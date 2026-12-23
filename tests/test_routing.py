@@ -978,7 +978,9 @@ class GwscliRouting(Harness):
         alone.mkdir()
         shutil.copy(GWSCLI_WRAPPER, alone / "gwscli")
         result = self.run_gwscli(self.wren(), wrapper=alone / "gwscli")
-        self.assert_fails(result, f"gws-accounts: {alone / 'gws'} is missing")
+        # The wrapper names the resolved path: on macOS the temporary directory is under /var,
+        # a symlink to /private/var.
+        self.assert_fails(result, f"gws-accounts: {alone.resolve() / 'gws'} is missing")
         self.assertNotIn("FETCHED=", result.stderr)
         self.assertEqual(len(self.endpoint.bodies), 1)
 
