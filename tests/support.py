@@ -86,9 +86,13 @@ done
 exec "$@"
 """
 
-FAKE_ENV = r"""printf '%s\n' "$@" >>"$STUB_ENV_ARG_LOG"
-exec /usr/bin/env "$@"
-"""
+
+def logging_stub(target: str) -> str:
+    """A stub that appends its arguments to $STUB_ARG_LOG, one per line, then execs TARGET."""
+    return f'printf \'%s\\n\' "$@" >>"$STUB_ARG_LOG"\nexec "{target}" "$@"'
+
+
+FAKE_ENV = logging_stub("/usr/bin/env")
 
 # What mise's shim does when mise has no gws version for the directory (a relocated HOME or
 # XDG_CONFIG_HOME hides mise's global config): exec the first gws on PATH outside its own
@@ -122,11 +126,6 @@ done
 echo "gwscli-stub: done" >&2
 exit "${STUB_EXIT:-0}"
 """
-
-
-def logging_stub(target: str) -> str:
-    """A stub that appends its arguments to $STUB_ARG_LOG, one per line, then execs TARGET."""
-    return f'printf \'%s\\n\' "$@" >>"$STUB_ARG_LOG"\nexec "{target}" "$@"'
 
 
 def secrets_cmd(key: str) -> list[str]:
@@ -213,15 +212,15 @@ class TokenEndpoint:
                 pass
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
 
     @property
     def url(self) -> str:
         return f"http://127.0.0.1:{self.server.server_address[1]}/token"
 
-    def form(self, index: int = -1) -> dict[str, str]:
-        """The form fields of POST number INDEX."""
-        return dict(urllib.parse.parse_qsl(self.bodies[index], keep_blank_values=True, strict_parsing=True))
+    def form(self) -> dict[str, str]:
+        """The form fields of the last POST."""
+        return dict(urllib.parse.parse_qsl(self.bodies[-1], keep_blank_values=True, strict_parsing=True))
 
     def close(self) -> None:
         self.server.shutdown()

@@ -47,7 +47,7 @@ print_counts() {
     # --count [DATE]: print, as one JSON object, the request counts of the
     # selected account, or of every account when none is selected, on Pacific
     # date DATE, today when it is left out.
-    local date counts name selected="" date_re='^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+    local date counts name date_re='^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
     local -a names files
     (( $# <= 1 )) || die "--count takes at most one argument, a Pacific date as YYYY-MM-DD"
     if (( $# == 1 )); then
@@ -61,7 +61,6 @@ print_counts() {
     case "$SELECTION" in
         account)
             account_listed "$ACCOUNT" || die_unknown_account
-            selected="$ACCOUNT"
             names=("$ACCOUNT")
             ;;
         passthrough) die_passthrough ;;
@@ -74,22 +73,20 @@ print_counts() {
     require_command perl
     counts="$("${PERL_COMMAND[@]}" counts "$date" ${files[@]+"${files[@]}"})" ||
         die "could not read the request counts"
-    jq -c --arg date "$date" --arg selected "$selected" --arg counts "$counts" '
-        (if $selected == "" then keys_unsorted else [$selected] end) as $names
+    jq -nc --arg date "$date" --arg counts "$counts" '
+        $ARGS.positional as $names
         | reduce ($counts | split("\n") | .[] | select(. != "") | split("\t")) as [$index, $product, $count]
             (reduce $names[] as $name ({}; .[$name] = {});
              .[$names[$index | tonumber]][$product] += ($count | tonumber))
-        | {date: $date, accounts: .}' "$ACCOUNTS_FILE"
+        | {date: $date, accounts: .}' --args ${names[@]+"${names[@]}"}
 }
 
 count_request() {
-    # Add this call's daily request cost to ACCOUNT's count for its service on
+    # Add this call's daily request cost to ACCOUNT's count for service $1 on
     # today's Pacific date: 10 for the Gmail tools Google bills at 10, else 1.
-    local product tool cost=1 name_re='^[A-Za-z0-9_.-]+$'
-    product="$(first_arg "$@")"
+    local product="$1" tool cost=1
+    shift
     tool="$(second_arg "$@")"
-    [[ "$product" =~ $name_re ]] ||
-        die "bin/gwscli counts each call under its service, and '$product' is not a service name"
     if [[ "$product" == gmail && ( "$tool" == search_threads || "$tool" == list_drafts ) ]]; then
         cost=10
     fi
@@ -150,27 +147,26 @@ exec_gwscli() {
 
 run_gwscli_on_credential() {
     # Run real gwscli $1 on the access token of tier $3's credential, the
-    # variable $2: an authorized_user JSON credential is traded for one, and a
-    # bare token passes as it is. The token goes through this process's
-    # environment, never as an argument.
-    local real="$1" key="$2" tier="$3"
-    shift 3
+    # variable $2, counting the call under service $4: an authorized_user JSON
+    # credential is traded for one, and a bare token passes as it is. The
+    # token goes through this process's environment, never as an argument.
+    local real="$1" key="$2" tier="$3" service="$4"
+    shift 4
     classify_credential "$key"
     if [[ "$CREDENTIAL_KIND" == json ]]; then
         exchange_refresh_token "$key" "$tier"
     else
         ACCESS_TOKEN="${!key}"
     fi
-    count_request "$@"
+    count_request "$service" "$@"
     export GWSCLI_OAUTH_TOKEN="$ACCESS_TOKEN"
     exec_gwscli "$real" "$@"
 }
 
 gwscli_main() {
-    PROGRAM=gwscli SELF="${BASH_SOURCE[0]}"
-    local real_gwscli cmd handed_pid handed_list arg
-    read -r handed_pid handed_list <<< "${GWS_ACCOUNTS_HANDED:-}" || true
-    [[ "$handed_pid" != "$$" ]] || HANDED="$handed_list"
+    PROGRAM=gwscli
+    local real_gwscli cmd arg name_re='^[A-Za-z0-9_.-]+$'
+    read_handed
     if [[ "${1:-}" == --count ]]; then
         shift
         print_counts "$@"
@@ -193,6 +189,8 @@ gwscli_main() {
     fi
     [[ "$cmd" != auth ]] ||
         die "bin/gwscli does not run gwscli auth. It gives gwscli each call's token from the account's tier, and a gwscli auth sign-in is one per OS user, which every account would share."
+    # The service names the count the call adds to.
+    [[ "$cmd" =~ $name_re ]] || die "'$cmd' is not a gwscli service name"
 
     resolve_selection
     case "$SELECTION" in
@@ -207,7 +205,7 @@ gwscli_main() {
     require_known_tier
     tier_route "$TIER_KEY" "$tier"
     [[ "$ROUTE" != release ]] || run_tier_command "$tier" "$@"
-    run_gwscli_on_credential "$real_gwscli" "$TIER_KEY" "$tier" "$@"
+    run_gwscli_on_credential "$real_gwscli" "$TIER_KEY" "$tier" "$cmd" "$@"
 }
 
 gwscli_main "$@"

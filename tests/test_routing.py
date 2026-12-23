@@ -234,7 +234,7 @@ class Routing(Harness):
             "STUB_INHERITED_GOOGLE_WORKSPACE_CLI_CLIENT_ID": "inherited-client-id",
             "STUB_INHERITED_GOOGLE_WORKSPACE_CLI_CLIENT_SECRET": "inherited-client-secret",
             "STUB_INHERITED_GOOGLE_WORKSPACE_CLI_TOKEN": "inherited-bearer-value",
-            "STUB_ENV_ARG_LOG": str(env_log),
+            "STUB_ARG_LOG": str(env_log),
         })
         self.assertEqual(result.returncode, 0, result.stderr)
         got = fields(result.stdout)
@@ -597,7 +597,7 @@ class GwscliRouting(Harness):
         self.assert_fails(result, "gws-accounts: ", *needles)
         self.assertNotIn("FETCHED=", result.stderr)
         self.assertEqual(self.endpoint.bodies, [])
-        self.assertFalse(self.requests_file.exists())
+        self.assertEqual(list(self.gws_root.glob("*/gwscli-requests")), [])
 
     def assert_exchange_failed(self, result, *needles: str) -> None:
         """The token exchange failed: gwscli never ran, nothing was counted, and no secret was printed."""
@@ -668,7 +668,7 @@ class GwscliRouting(Harness):
                           ("already set", {"GWS_ACCOUNT": "wren", "GWS_WREN_READ_OAUTH": refreshable("wren-read")})):
             with self.subTest(name):
                 log.unlink(missing_ok=True)
-                result = self.run_gwscli({**env, "STUB_ARG_LOG": str(log), "STUB_ENV_ARG_LOG": str(log)})
+                result = self.run_gwscli({**env, "STUB_ARG_LOG": str(log)})
                 self.assert_ran_on_the_granted_token(result)
                 arguments = log.read_text(encoding="utf-8")
                 self.assertIn("--data-binary", arguments)
@@ -811,6 +811,21 @@ class GwscliRouting(Harness):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('"id": "personal-read"', result.stdout)
 
+    def test_gws_runs_a_store_outside_the_accounts_when_gws_account_names_a_held_one(self):
+        # Minting a credential into a throwaway store: as in resolve_selection, the store wins
+        # over an exported GWS_ACCOUNT, and gws runs on it with no credential injected.
+        env = {"GWS_ACCOUNT": "wren", "GOOGLE_WORKSPACE_CLI_CONFIG_DIR": "/tmp/mint-store",
+               "STUB_VALUE_GWS_WREN_READ_OAUTH": refreshable("wren-read")}
+        for args in (["drive", "files", "list"], ["auth", "login"]):
+            with self.subTest(args=args):
+                result = self.run_gws(env, args=args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(fields(result.stdout)["DIR"], "/tmp/mint-store")
+                self.assertEqual(fields(result.stdout)["FILE"], "")
+                self.assertIn(f"ARG={args[-1]}\n", result.stdout)
+                self.assertNotIn("FETCHED=", result.stderr)
+                self.assertNotIn("held to gwscli", result.stderr)
+
     def test_gws_lists_an_account_held_to_gwscli_as_such(self):
         result = self.run_gws()
         self.assert_fails(result, "no account selected",
@@ -941,6 +956,11 @@ class GwscliRouting(Harness):
             for args in (["auth", "login"], ["auth", "status"]):
                 with self.subTest(env=env, args=args):
                     self.assert_gwscli_refused(self.run_gwscli(env, args=args), "does not run gwscli auth")
+
+    def test_a_bad_service_name_is_refused_before_any_secret(self):
+        for args in (["gm ail", "list_labels"], ["gmail\tlist_labels"], ["../gmail", "list_labels"]):
+            with self.subTest(args=args):
+                self.assert_gwscli_refused(self.run_gwscli(self.wren(), args=args), "is not a gwscli service name")
 
     def test_oauth_token_flag_is_refused(self):
         for args in (["gmail", "list_labels", "--oauth_token=caller-token"],

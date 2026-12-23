@@ -169,7 +169,6 @@ def errors:
 #     from 0. A missing file holds no count.
 readonly PERL_HELPER='
 use strict;
-use Fcntl qw(:flock O_RDWR O_CREAT);
 binmode STDOUT;
 my $char = qr/[\x00-\x7F]|[\xC2-\xDF][\x80-\xBF]|\xE0[\xA0-\xBF][\x80-\xBF]|[\xE1-\xEC\xEE\xEF][\x80-\xBF]{2}|\xED[\x80-\x9F][\x80-\xBF]|\xF0[\x90-\xBF][\x80-\xBF]{2}|[\xF1-\xF3][\x80-\xBF]{3}|\xF4[\x80-\x8F][\x80-\xBF]{2}/;
 # Valid when its characters tile it: a byte no character starts is left over.
@@ -216,9 +215,10 @@ if ($mode eq "find") {
     my ($file, $date, $product, $cost) = @ARGV;
     (my $dir = $file) =~ s{/[^/]*\z}{};
     mkdir($dir, 0700) or $!{EEXIST} or die "gws-accounts: cannot create $dir: $!\n";
-    sysopen(my $fh, $file, O_RDWR | O_CREAT, 0600) or die "gws-accounts: cannot open $file: $!\n";
+    require Fcntl;
+    sysopen(my $fh, $file, Fcntl::O_RDWR() | Fcntl::O_CREAT(), 0600) or die "gws-accounts: cannot open $file: $!\n";
     binmode $fh;
-    flock($fh, LOCK_EX) or die "gws-accounts: cannot lock $file: $!\n";
+    flock($fh, Fcntl::LOCK_EX()) or die "gws-accounts: cannot lock $file: $!\n";
     my @cut = gmtime(time - 60 * 86400);
     my $cutoff = sprintf("%04d-%02d-%02d", $cut[5] + 1900, $cut[4] + 1, $cut[3]);
     my ($text, $added) = ("", 0);
@@ -236,6 +236,7 @@ if ($mode eq "find") {
     print $fh $text or die "gws-accounts: cannot write $file: $!\n";
     close($fh) or die "gws-accounts: cannot write $file: $!\n";
 } elsif ($mode eq "counts") {
+    require Fcntl;
     my $date = shift @ARGV;
     for my $i (0 .. $#ARGV) {
         my $fh;
@@ -243,7 +244,7 @@ if ($mode eq "find") {
             next if $!{ENOENT};
             die "gws-accounts: cannot read $ARGV[$i]: $!\n";
         }
-        flock($fh, LOCK_SH) or die "gws-accounts: cannot lock $ARGV[$i]: $!\n";
+        flock($fh, Fcntl::LOCK_SH()) or die "gws-accounts: cannot lock $ARGV[$i]: $!\n";
         for my $line (count_lines($fh, $ARGV[$i])) {
             print "$i\t$line->[1]\t$line->[2]\n" if $line->[0] eq $date;
         }
@@ -271,21 +272,27 @@ is_wrapper() {
 # the same pid: mise's shim does, when mise has no gws version for the
 # directory (a relocated HOME or XDG_CONFIG_HOME hides mise's global config),
 # and this wrapper is that first gws. GWS_ACCOUNTS_HANDED ("<pid> <gws>:<gws>…")
-# names every gws this wrapper handed the call to in that pid, and main reads
-# them into HANDED; the lookup skips each one, and any path to the same file
-# (every shim of one mise), so the call reaches the gws past them or fails,
-# instead of the two exec'ing each other forever. bin/gwscli does the same
-# for gwscli.
+# names every gws this wrapper handed the call to in that pid, and read_handed
+# reads them into HANDED; the lookup skips each one, and any path to the same
+# file (every shim of one mise), so the call reaches the gws past them or
+# fails, instead of the two exec'ing each other forever. bin/gwscli does the
+# same for gwscli.
 HANDED=""
 # 1 while the launch being built runs under util-linux script, which hands the
 # command to the caller's $SHELL first, a hop this wrapper cannot test.
 # macOS's script runs the command itself.
 VIA_SCRIPT=0
-# The program a launch runs (gws, or gwscli) and the entry point a tier
-# command re-enters: this file's main sets them, and bin/gwscli's main, which
-# runs with this file sourced, sets its own.
+# The program a launch runs: gws, or gwscli under bin/gwscli, which runs with
+# this file sourced. Each main sets it.
 PROGRAM=""
-SELF=""
+
+read_handed() {
+    # HANDED := the programs GWS_ACCOUNTS_HANDED names, when this pid handed
+    # the call to them.
+    local pid list
+    read -r pid list <<< "${GWS_ACCOUNTS_HANDED:-}" || true
+    [[ "$pid" != "$$" ]] || HANDED="$list"
+}
 
 handed_back() {
     local IFS=':'
@@ -397,7 +404,11 @@ require_command() {
 }
 
 validate_accounts() {
-    [[ -f "$ACCOUNTS_FILE" ]] || die "$ACCOUNTS_FILE not found. Create it (see the gws-accounts README), or set GOOGLE_WORKSPACE_CLI_CONFIG_DIR to a gws config directory outside it to run gws without an account."
+    if [[ ! -f "$ACCOUNTS_FILE" ]]; then
+        local outside=""
+        [[ "$PROGRAM" != gws ]] || outside=", or set GOOGLE_WORKSPACE_CLI_CONFIG_DIR to a gws config directory outside it to run gws without an account"
+        die "$ACCOUNTS_FILE not found. Create it (see the gws-accounts README)$outside."
+    fi
     require_command jq
     local err
     err="$(jq -r "${JQ_DEFS}"'first(errors) // empty' "$ACCOUNTS_FILE")" || die "$ACCOUNTS_FILE is not valid JSON"
@@ -474,25 +485,38 @@ $(list_tiers "$ACCOUNT")"
 
 refuse_account_held_to_gwscli() {
     # bin/gws refuses, on every call, an account that accounts.json holds to
-    # gwscli ("cli": "gwscli"), whether GWS_ACCOUNT or
-    # GOOGLE_WORKSPACE_CLI_CONFIG_DIR names it. A name that is not an account
-    # name, and an accounts file with an error, are left to the checks that
-    # report them.
-    local dir="${GOOGLE_WORKSPACE_CLI_CONFIG_DIR:-}" held
-    while [[ "$dir" == */ ]]; do
-        dir="${dir%/}"
-    done
-    [[ "${dir%/*}" == "$ACCOUNTS_ROOT" ]] || dir=""
-    [[ -n "${GWS_ACCOUNT:-}$dir" && -f "$ACCOUNTS_FILE" ]] || return 0
+    # gwscli ("cli": "gwscli") when the call selects it as resolve_selection
+    # does: GOOGLE_WORKSPACE_CLI_CONFIG_DIR naming its directory, or
+    # GWS_ACCOUNT naming it while that variable is unset or names the same
+    # directory. A store outside the accounts wins over GWS_ACCOUNT, so a
+    # login minted into a throwaway store still runs. A name that is not an
+    # account name, and an accounts file with an error, are left to the
+    # checks that report them.
+    local short="${GWS_ACCOUNT:-}" held
+    split_config_dir
+    [[ -z "$CONFIG_DIR" || "$CONFIG_DIR" == "$ACCOUNTS_ROOT/$short" ]] || short=""
+    [[ -n "$short$CONFIG_DIR_ACCOUNT" && -f "$ACCOUNTS_FILE" ]] || return 0
     require_command jq
-    held="$(jq -r --arg short "${GWS_ACCOUNT:-}" --arg dir_account "${dir##*/}" "${JQ_DEFS}"'
+    held="$(jq -r --arg short "$short" --arg dir_account "$CONFIG_DIR_ACCOUNT" "${JQ_DEFS}"'
         . as $f
         | select(isempty(errors))
-        | first(($short, $dir_account)
-            | select(. != "" and . != "." and . != ".." and (contains("/") | not)) as $name
-            | select($f[$name].cli == "gwscli") | $name)' "$ACCOUNTS_FILE" 2>/dev/null)" || return 0
+        | first(($short, $dir_account) | . as $name | select($f[$name].cli == "gwscli") | $name)' \
+        "$ACCOUNTS_FILE" 2>/dev/null)" || return 0
     [[ -n "$held" ]] || return 0
     die "account $held is held to gwscli (\"cli\": \"gwscli\" in $ACCOUNTS_FILE): from 2027-02-01 Google lets AI agents reach Workspace data only through its MCP servers or gwscli. Run the call with gwscli instead: GWS_ACCOUNT=$(printf '%q' "$held") gwscli <service> <tool>"
+}
+
+split_config_dir() {
+    # CONFIG_DIR := GOOGLE_WORKSPACE_CLI_CONFIG_DIR without trailing slashes.
+    # CONFIG_DIR_ACCOUNT := its last component when it sits directly in
+    # ACCOUNTS_ROOT, the account it would name, else "".
+    CONFIG_DIR="${GOOGLE_WORKSPACE_CLI_CONFIG_DIR:-}" CONFIG_DIR_ACCOUNT=""
+    while [[ "$CONFIG_DIR" == */ ]]; do
+        CONFIG_DIR="${CONFIG_DIR%/}"
+    done
+    if [[ -n "$CONFIG_DIR" && "${CONFIG_DIR%/*}" == "$ACCOUNTS_ROOT" ]]; then
+        CONFIG_DIR_ACCOUNT="${CONFIG_DIR##*/}"
+    fi
 }
 
 resolve_selection() {
@@ -501,13 +525,12 @@ resolve_selection() {
     case "$dir" in
         "~"*) die "GOOGLE_WORKSPACE_CLI_CONFIG_DIR starts with a literal ~ ('$dir'). A quoted ~ does not expand, and gws would write under ./~ instead. Use \"\$HOME/.config/gws/<account>\"." ;;
     esac
-    while [[ "$dir" == */ ]]; do
-        dir="${dir%/}"
-    done
-    if [[ -n "$dir" && "${dir%/*}" == "$ACCOUNTS_ROOT" && -f "$ACCOUNTS_FILE" ]]; then
+    split_config_dir
+    dir="$CONFIG_DIR"
+    if [[ -n "$CONFIG_DIR_ACCOUNT" && -f "$ACCOUNTS_FILE" ]]; then
         validate_accounts
-        if account_listed "${dir##*/}"; then
-            dir_account="${dir##*/}"
+        if account_listed "$CONFIG_DIR_ACCOUNT"; then
+            dir_account="$CONFIG_DIR_ACCOUNT"
         fi
     fi
     if [[ -n "$short" ]]; then
@@ -886,13 +909,14 @@ run_on_tier_credential() {
 }
 
 run_tier_command() {
-    # Run the tier's command around SELF, the entry point. The re-entered copy
-    # touches the marker before anything else (tier_route), so a command that
-    # never ran PROGRAM is told apart from one that ran it and failed.
+    # Run the tier's command around this entry point ($0: bin/gws, or
+    # bin/gwscli). The re-entered copy touches the marker before anything else
+    # (tier_route), so a command that never ran PROGRAM is told apart from one
+    # that ran it and failed.
     local tier="$1"
     shift
     local self rc=0
-    self="$(readlink -f "$SELF")"
+    self="$(readlink -f "$0")"
     MARKER_DIR="$(mktemp -d)"
     trap 'rm -rf -- "$MARKER_DIR"' EXIT
     GWS_ACCOUNTS_REENTRY="${MARKER_DIR}/entered" "${TIER_COMMAND[@]}" "$self" "$@" || rc=$?
@@ -947,11 +971,10 @@ run_auth_login_headless() {
 }
 
 main() {
-    PROGRAM=gws SELF="${BASH_SOURCE[0]}"
+    PROGRAM=gws
     refuse_account_held_to_gwscli
-    local real_gws cmd handed_pid handed_list
-    read -r handed_pid handed_list <<< "${GWS_ACCOUNTS_HANDED:-}" || true
-    [[ "$handed_pid" != "$$" ]] || HANDED="$handed_list"
+    local real_gws cmd
+    read_handed
     real_gws="$(find_real gws "npm install -g @googleworkspace/cli")"
     cmd="$(first_arg "$@")"
     # Every launch of real gws checks the .env gws would load (real_command).
