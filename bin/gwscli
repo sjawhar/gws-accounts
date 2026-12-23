@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+# gws-accounts-wrapper: gwscli, Google's Workspace CLI, on named accounts and tiers.
+#
+# Install ahead of the real gwscli on PATH, next to bin/gws, which this file
+# sources for its account, tier and launch code. A call selects its account
+# and tier as a bin/gws call does: GWS_ACCOUNT=<account> (or
+# GOOGLE_WORKSPACE_CLI_CONFIG_DIR="$HOME/.config/gws/<account>") and
+# GWS_TIER=<tier>, default `read`. The wrapper runs the tier's command, turns
+# the credential it releases into an access token, and gives gwscli that token
+# alone, in GWSCLI_OAUTH_TOKEN. `gwscli --count [YYYY-MM-DD]` prints the
+# requests each account made on a Pacific date. README.md has the contract.
+set -euo pipefail
+
+GWS_LIBRARY="$(readlink -f "${BASH_SOURCE[0]}")"
+GWS_LIBRARY="${GWS_LIBRARY%/*}/gws"
+if [[ ! -f "$GWS_LIBRARY" ]]; then
+    echo "gws-accounts: $GWS_LIBRARY is missing; bin/gwscli runs only from a checkout that holds bin/gws next to it" >&2
+    exit 1
+fi
+# shellcheck source=SCRIPTDIR/gws
+source "$GWS_LIBRARY"
+
+readonly GWSCLI_INSTALL="https://developers.google.com/workspace/guides/workspace-cli"
+readonly GOOGLE_TOKEN_URL="https://oauth2.googleapis.com/token"
+# Each account's request counts, in its directory under ACCOUNTS_ROOT.
+readonly REQUESTS_FILE="gwscli-requests"
+
+# The form an authorized_user JSON credential trades its refresh token with,
+# or the name of the first field it lacks.
+readonly JQ_TOKEN_FORM='
+if length != 1 or (.[0] | type) != "object" then error("not one JSON object") else .[0] end
+| first(("client_id", "client_secret", "refresh_token") as $field
+    | select(.[$field] | type != "string" or . == "") | $field)
+  // "grant_type=refresh_token&client_id=\(.client_id | @uri)&client_secret=\(.client_secret | @uri)&refresh_token=\(.refresh_token | @uri)"
+'
+
+pacific_date() {
+    # Google counts a day's requests on Pacific time.
+    TZ=America/Los_Angeles date +%F
+}
+
+die_passthrough() {
+    die "bin/gwscli runs only on an account listed in $ACCOUNTS_FILE, and GOOGLE_WORKSPACE_CLI_CONFIG_DIR=$GOOGLE_WORKSPACE_CLI_CONFIG_DIR is not one. Unset it, and select the account with GWS_ACCOUNT=<account>."
+}
+
+print_counts() {
+    # --count [DATE]: print, as one JSON object, the request counts of the
+    # selected account, or of every account when none is selected, on Pacific
+    # date DATE, today when it is left out.
+    local date counts name selected="" date_re='^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+    local -a names files
+    (( $# <= 1 )) || die "--count takes at most one argument, a Pacific date as YYYY-MM-DD"
+    if (( $# == 1 )); then
+        [[ "$1" =~ $date_re ]] || die "--count takes a Pacific date as YYYY-MM-DD, got '$1'"
+        date="$1"
+    else
+        date="$(pacific_date)"
+    fi
+    resolve_selection
+    validate_accounts
+    case "$SELECTION" in
+        account)
+            account_listed "$ACCOUNT" || die_unknown_account
+            selected="$ACCOUNT"
+            names=("$ACCOUNT")
+            ;;
+        passthrough) die_passthrough ;;
+        none) eval "names=($(jq -r 'keys_unsorted | @sh' "$ACCOUNTS_FILE"))" ;;
+    esac
+    files=()
+    for name in ${names[@]+"${names[@]}"}; do
+        files+=("$ACCOUNTS_ROOT/$name/$REQUESTS_FILE")
+    done
+    require_command perl
+    counts="$("${PERL_COMMAND[@]}" counts "$date" ${files[@]+"${files[@]}"})" ||
+        die "could not read the request counts"
+    jq -c --arg date "$date" --arg selected "$selected" --arg counts "$counts" '
+        (if $selected == "" then keys_unsorted else [$selected] end) as $names
+        | reduce ($counts | split("\n") | .[] | select(. != "") | split("\t")) as [$index, $product, $count]
+            (reduce $names[] as $name ({}; .[$name] = {});
+             .[$names[$index | tonumber]][$product] += ($count | tonumber))
+        | {date: $date, accounts: .}' "$ACCOUNTS_FILE"
+}
+
+count_request() {
+    # Add this call's daily request cost to ACCOUNT's count for its service on
+    # today's Pacific date: 10 for the Gmail tools Google bills at 10, else 1.
+    local product tool cost=1 name_re='^[A-Za-z0-9_.-]+$'
+    product="$(first_arg "$@")"
+    tool="$(second_arg "$@")"
+    [[ "$product" =~ $name_re ]] ||
+        die "bin/gwscli counts each call under its service, and '$product' is not a service name"
+    if [[ "$product" == gmail && ( "$tool" == search_threads || "$tool" == list_drafts ) ]]; then
+        cost=10
+    fi
+    require_command perl
+    "${PERL_COMMAND[@]}" count "$ACCOUNTS_ROOT/$ACCOUNT/$REQUESTS_FILE" "$(pacific_date)" "$product" "$cost" ||
+        die "could not add this call to the request count of account $ACCOUNT, so gwscli did not run"
+}
+
+check_token_url() {
+    # TOKEN_URL := Google's token endpoint, or GWS_ACCOUNTS_TOKEN_URL, which
+    # the tests point at a stub on this host. Any other value would send a
+    # refresh token elsewhere, so it is refused.
+    local loopback='^http://(127\.0\.0\.1|localhost):[0-9]+(/[^[:space:]]*)?$'
+    TOKEN_URL="${GWS_ACCOUNTS_TOKEN_URL:-$GOOGLE_TOKEN_URL}"
+    [[ -z "${GWS_ACCOUNTS_TOKEN_URL:-}" || "$TOKEN_URL" =~ $loopback ]] ||
+        die "GWS_ACCOUNTS_TOKEN_URL=$GWS_ACCOUNTS_TOKEN_URL is not http://127.0.0.1:<port> or http://localhost:<port>. It exists for the tests' stub token endpoint; unset it to reach Google."
+}
+
+exchange_refresh_token() {
+    # ACCESS_TOKEN := the access token TOKEN_URL grants for the authorized_user
+    # JSON credential in variable $1, which tier $2 released. Its refresh
+    # token, client id and client secret reach curl on its stdin, never as
+    # arguments, and only the answer's access_token is kept.
+    local key="$1" tier="$2" form response status body detail rc=0
+    require_command jq
+    require_command curl
+    form="$(printf '%s' "${!key}" | jq -rs "$JQ_TOKEN_FORM" 2>/dev/null)" || die "$key is not one valid JSON object"
+    case "$form" in
+        grant_type=*) ;;
+        *) die "$key is missing a non-empty $form" ;;
+    esac
+    # -q skips every .curlrc, and -g reads the URL as written.
+    response="$(printf '%s' "$form" | curl -q -sS -g --data-binary @- -w '\n%{http_code}' -- "$TOKEN_URL")" || rc=$?
+    (( rc == 0 )) || die "the token exchange for account $ACCOUNT, tier $tier could not reach $TOKEN_URL (curl exit $rc)"
+    status="${response##*$'\n'}" body="${response%$'\n'*}"
+    if [[ "$status" != 200 ]]; then
+        # Only the error fields: a body could carry a token.
+        detail="$(printf '%s' "$body" | jq -r '[(.error | strings), (.error_description | strings)] | join(": ")' 2>/dev/null)" ||
+            detail=""
+        die "the token exchange for account $ACCOUNT, tier $tier failed: HTTP $status${detail:+ $detail}"
+    fi
+    ACCESS_TOKEN="$(printf '%s' "$body" | jq -r '.access_token | strings' 2>/dev/null)" || ACCESS_TOKEN=""
+    [[ -n "$ACCESS_TOKEN" && "$ACCESS_TOKEN" != *[[:space:]]* ]] ||
+        die "the token exchange for account $ACCOUNT, tier $tier answered HTTP 200 without an access_token"
+}
+
+exec_gwscli() {
+    # Exec real gwscli $1 on the call's arguments, with telemetry off and
+    # stdin closed, so a sensitive action's approval prompt reads no answer
+    # from the caller, and with no GWS_*_OAUTH (scrubbed_command). Its
+    # output and exit status are the call's.
+    local real="$1"
+    shift
+    export GWSCLI_TELEMETRY_ENABLED=0
+    scrubbed_command "$real"
+    exec "${REAL_COMMAND[@]}" "$@" </dev/null
+}
+
+run_gwscli_on_credential() {
+    # Run real gwscli $1 on the access token of tier $3's credential, the
+    # variable $2: an authorized_user JSON credential is traded for one, and a
+    # bare token passes as it is. The token goes through this process's
+    # environment, never as an argument.
+    local real="$1" key="$2" tier="$3"
+    shift 3
+    classify_credential "$key"
+    if [[ "$CREDENTIAL_KIND" == json ]]; then
+        exchange_refresh_token "$key" "$tier"
+    else
+        ACCESS_TOKEN="${!key}"
+    fi
+    count_request "$@"
+    export GWSCLI_OAUTH_TOKEN="$ACCESS_TOKEN"
+    exec_gwscli "$real" "$@"
+}
+
+gwscli_main() {
+    PROGRAM=gwscli SELF="${BASH_SOURCE[0]}"
+    local real_gwscli cmd handed_pid handed_list arg
+    read -r handed_pid handed_list <<< "${GWS_ACCOUNTS_HANDED:-}" || true
+    [[ "$handed_pid" != "$$" ]] || HANDED="$handed_list"
+    if [[ "${1:-}" == --count ]]; then
+        shift
+        print_counts "$@"
+        exit 0
+    fi
+    for arg in "$@"; do
+        case "$arg" in
+            --oauth_token | --oauth_token=*)
+                die "--oauth_token would run the call on a token other than the one the account's tier releases. Drop it: bin/gwscli gives gwscli that tier's token itself." ;;
+        esac
+    done
+    real_gwscli="$(find_real gwscli "$GWSCLI_INSTALL")"
+    cmd="$(first_arg "$@")"
+
+    # A call with no service only prints help, and `gwscli version` its
+    # version: neither needs an account, and neither gets a token.
+    if [[ -z "$cmd" || "$cmd" == version ]]; then
+        unset GWSCLI_OAUTH_TOKEN
+        exec_gwscli "$real_gwscli" "$@"
+    fi
+    [[ "$cmd" != auth ]] ||
+        die "bin/gwscli does not run gwscli auth. It gives gwscli each call's token from the account's tier, and a gwscli auth sign-in is one per OS user, which every account would share."
+
+    resolve_selection
+    case "$SELECTION" in
+        none) die_no_account ;;
+        passthrough) die_passthrough ;;
+    esac
+    check_token_url
+    local tier="${GWS_TIER:-$DEFAULT_TIER}"
+    load_selected_account "$tier"
+    (( HAS_TIERS )) ||
+        die "account $ACCOUNT has no tiers. gwscli keeps one sign-in per OS user, which every account would share, so bin/gwscli runs only on a tier's credential. Give the account a tier in $ACCOUNTS_FILE."
+    require_known_tier
+    tier_route "$TIER_KEY" "$tier"
+    [[ "$ROUTE" != release ]] || run_tier_command "$tier" "$@"
+    run_gwscli_on_credential "$real_gwscli" "$TIER_KEY" "$tier" "$@"
+}
+
+gwscli_main "$@"

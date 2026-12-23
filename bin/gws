@@ -7,6 +7,8 @@
 # account with `tiers` runs on the credential its selected tier's command
 # injects (GWS_TIER=<tier>, default `read`). An account without tiers runs on
 # the login `gws auth login` stored in its directory. README.md has the contract.
+# bin/gwscli sources this file for its account, tier and launch code; main runs
+# only when this file is executed.
 set -euo pipefail
 
 readonly ACCOUNTS_ROOT="${HOME}/.config/gws"
@@ -106,6 +108,7 @@ def errors:
       | if ($a | test("^[^/]+$") | not) or $a == "." or $a == ".." then "account name \($a | tojson) is not a directory name"
         elif ($v | type) != "object" then "account \($a): its entry must be an object"
         elif ($v.description // "" | type) != "string" then "account \($a): description must be a string"
+        elif ($v | has("cli")) and ($v.cli | IN("gws", "gwscli") | not) then "account \($a): cli must be \"gws\" or \"gwscli\""
         elif ($v | has("tiers") | not) then empty
         elif ($v.tiers | type) != "object" or ($v.tiers | length) == 0 then "account \($a): tiers must be a non-empty object"
         else
@@ -156,12 +159,32 @@ def errors:
 #     valid UTF-8 in the same sense, which std::env::var needs to read it
 #     (iter.rs:34). The five names env drops above are never listed; none is
 #     a key the .env check protects or neutralises.
+#   count FILE DATE PRODUCT COST: add COST to PRODUCT's count on DATE in the
+#     request count file FILE, one DATE<TAB>PRODUCT<TAB>COUNT line each,
+#     creating FILE 0600 and its directory 0700 when missing. It holds an
+#     exclusive lock from reading to rewriting, so concurrent calls add up,
+#     and drops every date more than 60 days before today (UTC).
+#   counts DATE FILE...: for each count on DATE in the request count files,
+#     INDEX<TAB>PRODUCT<TAB>COUNT, INDEX being the file's place in the list
+#     from 0. A missing file holds no count.
 readonly PERL_HELPER='
 use strict;
+use Fcntl qw(:flock O_RDWR O_CREAT);
 binmode STDOUT;
 my $char = qr/[\x00-\x7F]|[\xC2-\xDF][\x80-\xBF]|\xE0[\xA0-\xBF][\x80-\xBF]|[\xE1-\xEC\xEE\xEF][\x80-\xBF]{2}|\xED[\x80-\x9F][\x80-\xBF]|\xF0[\x90-\xBF][\x80-\xBF]{2}|[\xF1-\xF3][\x80-\xBF]{3}|\xF4[\x80-\x8F][\x80-\xBF]{2}/;
 # Valid when its characters tile it: a byte no character starts is left over.
 sub utf8_valid { (my $rest = shift) =~ s/$char//g; return $rest eq "" }
+# The [DATE, PRODUCT, COUNT] lines of request count file $file, open on $fh.
+sub count_lines {
+    my ($fh, $file) = @_;
+    my @lines;
+    while (defined(my $line = <$fh>)) {
+        $line =~ /\A([0-9]{4}-[0-9]{2}-[0-9]{2})\t([^\t\n]+)\t([0-9]+)\n?\z/
+            or die sprintf("gws-accounts: %s line %d is not DATE<TAB>PRODUCT<TAB>COUNT\n", $file, $.);
+        push @lines, [$1, $2, $3];
+    }
+    return @lines;
+}
 my $mode = shift @ARGV;
 if ($mode eq "find") {
     my $dir = shift @ARGV;
@@ -189,6 +212,42 @@ if ($mode eq "find") {
     for my $name (sort keys %ENV) {
         print "$name\n" if $name =~ /\A[A-Za-z_][A-Za-z0-9_.]*\z/ && utf8_valid($ENV{$name});
     }
+} elsif ($mode eq "count") {
+    my ($file, $date, $product, $cost) = @ARGV;
+    (my $dir = $file) =~ s{/[^/]*\z}{};
+    mkdir($dir, 0700) or $!{EEXIST} or die "gws-accounts: cannot create $dir: $!\n";
+    sysopen(my $fh, $file, O_RDWR | O_CREAT, 0600) or die "gws-accounts: cannot open $file: $!\n";
+    binmode $fh;
+    flock($fh, LOCK_EX) or die "gws-accounts: cannot lock $file: $!\n";
+    my @cut = gmtime(time - 60 * 86400);
+    my $cutoff = sprintf("%04d-%02d-%02d", $cut[5] + 1900, $cut[4] + 1, $cut[3]);
+    my ($text, $added) = ("", 0);
+    for my $line (count_lines($fh, $file)) {
+        my ($day, $name, $count) = @$line;
+        next if $day lt $cutoff;
+        if (!$added && $day eq $date && $name eq $product) {
+            $count += $cost;
+            $added = 1;
+        }
+        $text .= "$day\t$name\t$count\n";
+    }
+    $text .= "$date\t$product\t$cost\n" unless $added;
+    seek($fh, 0, 0) && truncate($fh, 0) or die "gws-accounts: cannot rewrite $file: $!\n";
+    print $fh $text or die "gws-accounts: cannot write $file: $!\n";
+    close($fh) or die "gws-accounts: cannot write $file: $!\n";
+} elsif ($mode eq "counts") {
+    my $date = shift @ARGV;
+    for my $i (0 .. $#ARGV) {
+        my $fh;
+        unless (open($fh, "<:raw", $ARGV[$i])) {
+            next if $!{ENOENT};
+            die "gws-accounts: cannot read $ARGV[$i]: $!\n";
+        }
+        flock($fh, LOCK_SH) or die "gws-accounts: cannot lock $ARGV[$i]: $!\n";
+        for my $line (count_lines($fh, $ARGV[$i])) {
+            print "$i\t$line->[1]\t$line->[2]\n" if $line->[0] eq $date;
+        }
+    }
 } else {
     die "gws-accounts: no perl helper mode $mode\n";
 }
@@ -215,12 +274,18 @@ is_wrapper() {
 # names every gws this wrapper handed the call to in that pid, and main reads
 # them into HANDED; the lookup skips each one, and any path to the same file
 # (every shim of one mise), so the call reaches the gws past them or fails,
-# instead of the two exec'ing each other forever.
+# instead of the two exec'ing each other forever. bin/gwscli does the same
+# for gwscli.
 HANDED=""
 # 1 while the launch being built runs under util-linux script, which hands the
 # command to the caller's $SHELL first, a hop this wrapper cannot test.
 # macOS's script runs the command itself.
 VIA_SCRIPT=0
+# The program a launch runs (gws, or gwscli) and the entry point a tier
+# command re-enters: this file's main sets them, and bin/gwscli's main, which
+# runs with this file sourced, sets its own.
+PROGRAM=""
+SELF=""
 
 handed_back() {
     local IFS=':'
@@ -231,31 +296,30 @@ handed_back() {
     return 1
 }
 
-find_real_gws() {
+find_real() {
+    # Print the first $1 on PATH that is neither a copy of this wrapper nor
+    # one that handed the call back; $2 says how to install it.
     local candidate
     while IFS= read -r candidate; do
         is_wrapper "$candidate" && continue
         handed_back "$candidate" && continue
         printf '%s\n' "$candidate"
         return 0
-    done < <(type -ap gws)
-    echo "gws-accounts: the real gws is not on PATH (npm install -g @googleworkspace/cli)${HANDED:+; ${HANDED//:/, } handed the call back to this wrapper, as a mise shim does when mise has no gws version for the directory}" >&2
+    done < <(type -ap "$1")
+    echo "gws-accounts: the real $1 is not on PATH ($2)${HANDED:+; ${HANDED//:/, } handed the call back to this wrapper, as a mise shim does when mise has no $1 version for the directory}" >&2
     return 127
 }
 
 real_command() {
-    # REAL_COMMAND := real gws $1 behind env, which drops the re-entry marker
-    # and every GWS_*_OAUTH variable. Every launch builds its command here, so
-    # this is where the .env gws would load is checked, for subcommand $2.
+    # REAL_COMMAND := real gws $1 behind scrubbed_command. Every launch of gws
+    # builds its command here, so this is where the .env gws would load is
+    # checked, for subcommand $2.
     # Then neutralise what that .env could supply, by exporting in this
     # process, so no value becomes an argument (a proxy URL can carry a
     # password): a DOTENV_PROXY_PAIRS pair whose value dotenvy would keep for
     # one name gets that value in its twin, a pair it would keep for neither
     # is emptied, and each DOTENV_NEUTRAL_KEYS key it would not keep is
     # emptied.
-    # sh names the pid real gws runs in as handed the call. That pid is this
-    # wrapper's for an exec and a child's otherwise; sh knows its own where
-    # bash 3.2 has no $BASHPID, and its exec keeps it.
     local real_gws="$1" name pair upper lower
     snapshot_exported
     reject_redirecting_dotenv "${2:-}"
@@ -274,6 +338,16 @@ real_command() {
     for name in $DOTENV_NEUTRAL_KEYS; do
         dotenvy_keeps "$name" || export "$name="
     done
+    scrubbed_command "$real_gws"
+}
+
+scrubbed_command() {
+    # REAL_COMMAND := program $1 behind env, which drops the re-entry marker
+    # and every GWS_*_OAUTH variable, and sh, which names the pid the program
+    # runs in as handed the call. That pid is this wrapper's for an exec and a
+    # child's otherwise; sh knows its own where bash 3.2 has no $BASHPID, and
+    # its exec keeps it.
+    local real="$1" name
     REAL_COMMAND=(env -u GWS_ACCOUNTS_REENTRY)
     for name in $(compgen -v); do
         case "$name" in
@@ -281,7 +355,7 @@ real_command() {
         esac
     done
     REAL_COMMAND+=(/bin/sh -c 'GWS_ACCOUNTS_HANDED="$$ $0"; export GWS_ACCOUNTS_HANDED; exec "$@"'
-        "${HANDED:+$HANDED:}$real_gws" "$real_gws")
+        "${HANDED:+$HANDED:}$real" "$real")
 }
 
 exec_real() {
@@ -293,6 +367,7 @@ exec_real() {
 
 # gws parses its first non-flag argument as the service (`gws --format json
 # auth status` is an error), so these agree with gws about the subcommand.
+# gwscli reads the same two as its service and tool.
 first_arg() {
     local arg
     for arg in "$@"; do
@@ -302,7 +377,7 @@ first_arg() {
     done
 }
 
-auth_subcommand() {
+second_arg() {
     local arg seen=0
     for arg in "$@"; do
         [[ "$arg" == -* ]] && continue
@@ -333,6 +408,7 @@ list_accounts() {
     jq -r "${JQ_DEFS}"'
         to_entries[]
         | "  \(.key)\(.value | desc)",
+          (if .value.cli == "gwscli" then "      cli: gwscli: bin/gws refuses it; run it with gwscli" else empty end),
           (if (.value | has("tiers")) then (.value.tiers | to_entries[] | "      GWS_TIER=\(.key)\(.value | desc)")
            else "      no tiers: runs on the login gws auth login stored in its directory" end)' "$ACCOUNTS_FILE"
 }
@@ -346,24 +422,77 @@ account_listed() {
 }
 
 load_account() {
-    # Sets ACCOUNT_KNOWN, ACCOUNT_TOKEN, HAS_TIERS, TIER_KNOWN, TIER_TOKEN and
-    # TIER_COMMAND for account $1 and tier $2 from the validated accounts file.
-    ACCOUNT_KNOWN=0 ACCOUNT_TOKEN="" HAS_TIERS=0 TIER_KNOWN=0 TIER_TOKEN=""
+    # Sets ACCOUNT_KNOWN, HAS_TIERS, TIER_KNOWN, TIER_KEY (the tier's
+    # credential variable) and TIER_COMMAND for account $1 and tier $2 from
+    # the validated accounts file.
+    ACCOUNT_KNOWN=0 HAS_TIERS=0 TIER_KNOWN=0 TIER_KEY=""
     TIER_COMMAND=()
     local assignments
     assignments="$(jq -r --arg account "$1" --arg tier "$2" "${JQ_DEFS}"'
         if has($account) | not then "ACCOUNT_KNOWN=0"
         else .[$account] as $v
           | "ACCOUNT_KNOWN=1",
-            "ACCOUNT_TOKEN=\($account | token | @sh)",
             (if ($v | has("tiers") | not) then "HAS_TIERS=0"
              elif ($v.tiers | has($tier)) then
                "HAS_TIERS=1", "TIER_KNOWN=1",
-               "TIER_TOKEN=\($tier | token | @sh)",
+               "TIER_KEY=\("GWS_\($account | token)_\($tier | token)_OAUTH" | @sh)",
                "TIER_COMMAND=(\($v.tiers[$tier].command | @sh))"
              else "HAS_TIERS=1", "TIER_KNOWN=0" end)
         end' "$ACCOUNTS_FILE")" || die "reading $ACCOUNTS_FILE failed"
     eval "$assignments"
+}
+
+load_selected_account() {
+    # load_account for ACCOUNT on tier $1, dying with the account list when
+    # the accounts file does not list it.
+    validate_accounts
+    load_account "$ACCOUNT" "$1"
+    (( ACCOUNT_KNOWN )) || die_unknown_account
+}
+
+die_unknown_account() {
+    die "account '$ACCOUNT' is not in $ACCOUNTS_FILE. Accounts:
+$(list_accounts)"
+}
+
+die_no_account() {
+    validate_accounts
+    die "no account selected. Set GWS_ACCOUNT=<account> (or GOOGLE_WORKSPACE_CLI_CONFIG_DIR=\"\$HOME/.config/gws/<account>\"), and GWS_TIER=<tier> for a tier other than $DEFAULT_TIER. Accounts in $ACCOUNTS_FILE:
+$(list_accounts)"
+}
+
+require_known_tier() {
+    # Die, listing ACCOUNT's tiers, unless load_account found the call's tier.
+    (( ! TIER_KNOWN )) || return 0
+    if [[ -z "${GWS_TIER:-}" ]]; then
+        die "account $ACCOUNT has no $DEFAULT_TIER tier, so every call needs GWS_TIER. Tiers:
+$(list_tiers "$ACCOUNT")"
+    fi
+    die "account $ACCOUNT has no tier '$GWS_TIER'. Tiers:
+$(list_tiers "$ACCOUNT")"
+}
+
+refuse_account_held_to_gwscli() {
+    # bin/gws refuses, on every call, an account that accounts.json holds to
+    # gwscli ("cli": "gwscli"), whether GWS_ACCOUNT or
+    # GOOGLE_WORKSPACE_CLI_CONFIG_DIR names it. A name that is not an account
+    # name, and an accounts file with an error, are left to the checks that
+    # report them.
+    local dir="${GOOGLE_WORKSPACE_CLI_CONFIG_DIR:-}" held
+    while [[ "$dir" == */ ]]; do
+        dir="${dir%/}"
+    done
+    [[ "${dir%/*}" == "$ACCOUNTS_ROOT" ]] || dir=""
+    [[ -n "${GWS_ACCOUNT:-}$dir" && -f "$ACCOUNTS_FILE" ]] || return 0
+    require_command jq
+    held="$(jq -r --arg short "${GWS_ACCOUNT:-}" --arg dir_account "${dir##*/}" "${JQ_DEFS}"'
+        . as $f
+        | select(isempty(errors))
+        | first(($short, $dir_account)
+            | select(. != "" and . != "." and . != ".." and (contains("/") | not)) as $name
+            | select($f[$name].cli == "gwscli") | $name)' "$ACCOUNTS_FILE" 2>/dev/null)" || return 0
+    [[ -n "$held" ]] || return 0
+    die "account $held is held to gwscli (\"cli\": \"gwscli\" in $ACCOUNTS_FILE): from 2027-02-01 Google lets AI agents reach Workspace data only through its MCP servers or gwscli. Run the call with gwscli instead: GWS_ACCOUNT=$(printf '%q' "$held") gwscli <service> <tool>"
 }
 
 resolve_selection() {
@@ -426,6 +555,44 @@ reject_unselected_credentials() {
     local key="$1" tier="$2"
     foreign_credential "$key"
     [[ -z "$FOREIGN" ]] || die "$FOREIGN is set, but this call selects account $ACCOUNT, tier $tier, whose credential is $key. Unset $FOREIGN: the wrapper runs the selected tier's command itself, and GWS_TIER chooses the tier."
+}
+
+tier_route() {
+    # ROUTE := how this call gets tier $2's credential, the variable $1:
+    # entered (the tier command re-entered this wrapper with $1 set), caller
+    # (the caller set $1 itself) or release (run_tier_command must release
+    # it). A re-entered copy touches its marker before anything else, so
+    # run_tier_command tells a command that never ran this wrapper apart from
+    # one that ran it and failed. A fresh call refuses another tier's
+    # credential.
+    local key="$1" tier="$2"
+    if [[ -n "${GWS_ACCOUNTS_REENTRY:-}" ]]; then
+        : >"$GWS_ACCOUNTS_REENTRY"
+        [[ -n "${!key:-}" ]] || die "the $tier tier command for $ACCOUNT ran $PROGRAM without setting $key"
+        ROUTE=entered
+        return 0
+    fi
+    reject_unselected_credentials "$key" "$tier"
+    if [[ -n "${!key:-}" ]]; then
+        ROUTE=caller
+    else
+        ROUTE=release
+    fi
+}
+
+classify_credential() {
+    # CREDENTIAL_KIND := json or token, for the tier credential in variable
+    # $1. A value whose first non-whitespace character is { is JSON, as jq
+    # reads it; anything else must be one bare token with no whitespace
+    # anywhere.
+    local json='^[[:space:]]*[{]'
+    if [[ "${!1}" =~ $json ]]; then
+        CREDENTIAL_KIND=json
+        return 0
+    fi
+    [[ -n "${!1}" && "${!1}" != *[[:space:]]* ]] ||
+        die "$1 is neither an authorized_user JSON credential nor a non-empty access token without whitespace"
+    CREDENTIAL_KIND=token
 }
 
 dotenv_file() {
@@ -684,14 +851,12 @@ run_on_tier_credential() {
     # empty private store, so no stored login or client configuration can
     # supply credentials or a quota project.
     local real_gws="$1" key="$2" store="$3" value token="" creds_file="" client_id="" client_secret="" rc=0
-    local json='^[[:space:]]*[{]'
     shift 3
     value="${!key}"
     TMP_DIR="$(mktemp -d)"
     trap 'rm -rf -- "$TMP_DIR"' EXIT
-    # A value whose first non-whitespace character is { is JSON, as jq reads it;
-    # anything else must be one bare token with no whitespace anywhere.
-    if [[ "$value" =~ $json ]]; then
+    classify_credential "$key"
+    if [[ "$CREDENTIAL_KIND" == json ]]; then
         creds_file="${TMP_DIR}/credential.json"
         (umask 077 && printf '%s' "$value" >"$creds_file")
         require_command jq
@@ -700,8 +865,6 @@ run_on_tier_credential() {
         client_secret="$(jq -r '.client_secret // empty' "$creds_file")" || die "$key is not valid JSON"
         [[ -n "$client_secret" ]] || die "$key is missing a non-empty client_secret"
     else
-        [[ -n "$value" && "$value" != *[[:space:]]* ]] ||
-            die "$key is neither an authorized_user JSON credential nor a non-empty access token without whitespace"
         token="$value" store=""
     fi
     [[ -n "$store" ]] || store="${TMP_DIR}/store"
@@ -723,21 +886,21 @@ run_on_tier_credential() {
 }
 
 run_tier_command() {
-    # Run the tier's command around this wrapper. The re-entered copy touches
-    # the marker before anything else, so a command that never ran gws is told
-    # apart from one that ran it and failed.
+    # Run the tier's command around SELF, the entry point. The re-entered copy
+    # touches the marker before anything else (tier_route), so a command that
+    # never ran PROGRAM is told apart from one that ran it and failed.
     local tier="$1"
     shift
     local self rc=0
-    self="$(readlink -f "${BASH_SOURCE[0]}")"
+    self="$(readlink -f "$SELF")"
     MARKER_DIR="$(mktemp -d)"
     trap 'rm -rf -- "$MARKER_DIR"' EXIT
     GWS_ACCOUNTS_REENTRY="${MARKER_DIR}/entered" "${TIER_COMMAND[@]}" "$self" "$@" || rc=$?
     if [[ ! -e "${MARKER_DIR}/entered" ]]; then
         if (( rc == 0 )); then
-            die "the $tier tier command for $ACCOUNT exited 0 without running gws: $(printf '%q ' "${TIER_COMMAND[@]}")"
+            die "the $tier tier command for $ACCOUNT exited 0 without running $PROGRAM: $(printf '%q ' "${TIER_COMMAND[@]}")"
         fi
-        echo "gws-accounts: the $tier tier command for $ACCOUNT failed (exit $rc) before running gws" >&2
+        echo "gws-accounts: the $tier tier command for $ACCOUNT failed (exit $rc) before running $PROGRAM" >&2
     fi
     exit "$rc"
 }
@@ -768,7 +931,7 @@ run_auth_login_headless() {
     # anything for any other call.
     local real_gws="$1"
     shift
-    [[ "$(first_arg "$@")" == auth && "$(auth_subcommand "$@")" == login ]] || return 0
+    [[ "$(first_arg "$@")" == auth && "$(second_arg "$@")" == login ]] || return 0
     [[ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}${MIR_SOCKET:-}" ]] || return 0
     command -v forward >/dev/null 2>&1 || return 0
     command -v script >/dev/null 2>&1 || die "script is not on PATH; it is needed to run gws auth login through forward"
@@ -784,10 +947,12 @@ run_auth_login_headless() {
 }
 
 main() {
+    PROGRAM=gws SELF="${BASH_SOURCE[0]}"
+    refuse_account_held_to_gwscli
     local real_gws cmd handed_pid handed_list
     read -r handed_pid handed_list <<< "${GWS_ACCOUNTS_HANDED:-}" || true
     [[ "$handed_pid" != "$$" ]] || HANDED="$handed_list"
-    real_gws="$(find_real_gws)"
+    real_gws="$(find_real gws "npm install -g @googleworkspace/cli")"
     cmd="$(first_arg "$@")"
     # Every launch of real gws checks the .env gws would load (real_command).
 
@@ -804,11 +969,7 @@ main() {
 
     resolve_selection
     case "$SELECTION" in
-        none)
-            validate_accounts
-            die "no account selected. Set GWS_ACCOUNT=<account> (or GOOGLE_WORKSPACE_CLI_CONFIG_DIR=\"\$HOME/.config/gws/<account>\"), and GWS_TIER=<tier> for a tier other than $DEFAULT_TIER. Accounts in $ACCOUNTS_FILE:
-$(list_accounts)"
-            ;;
+        none) die_no_account ;;
         passthrough)
             [[ -z "${GWS_TIER:-}" ]] || die "GWS_TIER=$GWS_TIER needs an account from $ACCOUNTS_FILE, and GOOGLE_WORKSPACE_CLI_CONFIG_DIR=$GOOGLE_WORKSPACE_CLI_CONFIG_DIR is not one"
             run_auth_login_headless "$real_gws" "$@"
@@ -816,16 +977,13 @@ $(list_accounts)"
             ;;
     esac
 
-    validate_accounts
     local tier="${GWS_TIER:-$DEFAULT_TIER}"
-    load_account "$ACCOUNT" "$tier"
-    (( ACCOUNT_KNOWN )) || die "account '$ACCOUNT' is not in $ACCOUNTS_FILE. Accounts:
-$(list_accounts)"
+    load_selected_account "$tier"
     export GOOGLE_WORKSPACE_CLI_CONFIG_DIR="${ACCOUNTS_ROOT}/${ACCOUNT}"
 
     if [[ "$cmd" == auth ]]; then
         [[ -z "${GWS_TIER:-}" ]] || die "gws auth manages the login stored in $GOOGLE_WORKSPACE_CLI_CONFIG_DIR; GWS_TIER does not apply to it"
-        if (( HAS_TIERS )) && [[ "$(auth_subcommand "$@")" == login ]]; then
+        if (( HAS_TIERS )) && [[ "$(second_arg "$@")" == login ]]; then
             die "$ACCOUNT gets its credentials from its tier commands, and a login stored in $GOOGLE_WORKSPACE_CLI_CONFIG_DIR would be used only when this wrapper is bypassed. Mint a tier's credential into a throwaway store instead: GOOGLE_WORKSPACE_CLI_CONFIG_DIR=\"\$(mktemp -d)\" gws auth login --scopes <scopes>, then gws auth export --unmasked (the google-workspace skill has the steps)."
         fi
         run_auth_login_headless "$real_gws" "$@"
@@ -848,35 +1006,23 @@ $(list_accounts)"
         die "$GOOGLE_WORKSPACE_CLI_CONFIG_DIR holds a stored login ($STORED). $ACCOUNT gets its credentials from its tier commands, and real gws would use that login whenever this wrapper is bypassed. Move it aside, which keeps it: mv '$stored_path' '$stored_path.pre-gws-accounts'. Or delete it: rm '$stored_path'"
     fi
 
-    if (( ! TIER_KNOWN )); then
-        if [[ -z "${GWS_TIER:-}" ]]; then
-            die "account $ACCOUNT has no $DEFAULT_TIER tier, so every call needs GWS_TIER. Tiers:
-$(list_tiers "$ACCOUNT")"
-        fi
-        die "account $ACCOUNT has no tier '$GWS_TIER'. Tiers:
-$(list_tiers "$ACCOUNT")"
-    fi
+    require_known_tier
 
-    local key="GWS_${ACCOUNT_TOKEN}_${TIER_TOKEN}_OAUTH" store=""
+    local store=""
     # The default tier keeps the account's store and its cached access token.
     # Any other tier runs on a private store: two tiers can share an OAuth
     # client, and gws would hand one tier the other's cached token.
     [[ "$tier" != "$DEFAULT_TIER" ]] || store="$GOOGLE_WORKSPACE_CLI_CONFIG_DIR"
 
-    if [[ -n "${GWS_ACCOUNTS_REENTRY:-}" ]]; then
-        : >"$GWS_ACCOUNTS_REENTRY"
-        [[ -n "${!key:-}" ]] || die "the $tier tier command for $ACCOUNT ran gws without setting $key"
-        run_on_tier_credential "$real_gws" "$key" "$store" "$@"
+    tier_route "$TIER_KEY" "$tier"
+    if [[ "$ROUTE" != entered ]]; then
+        # Before the tier command releases a credential, check the .env as the
+        # launch will see it, with the variables it assigns already set. The
+        # launch checks again, in case the tier command changed the directory.
+        ( tier_launch_env "" "" "$store" "" ""; snapshot_exported; reject_redirecting_dotenv "$cmd" ) || exit
     fi
-    reject_unselected_credentials "$key" "$tier"
-    # Before the tier command releases a credential, check the .env as the
-    # launch will see it, with the variables it assigns already set. The launch
-    # checks again, in case the tier command changed the directory.
-    ( tier_launch_env "" "" "$store" "" ""; snapshot_exported; reject_redirecting_dotenv "$cmd" ) || exit
-    if [[ -n "${!key:-}" ]]; then
-        run_on_tier_credential "$real_gws" "$key" "$store" "$@"
-    fi
-    run_tier_command "$tier" "$@"
+    [[ "$ROUTE" != release ]] || run_tier_command "$tier" "$@"
+    run_on_tier_credential "$real_gws" "$TIER_KEY" "$store" "$@"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

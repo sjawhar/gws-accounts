@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
-"""Routing tests for bin/gws: which credential reaches real gws, and every error.
+"""Routing tests for bin/gws and bin/gwscli: which credential reaches the real CLI, and every error.
 
 The stubs and the Harness base class are in support.py.
 """
 
 import json
+import os
 import shutil
+import socket
+import stat
+import subprocess
 import unittest
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
-from support import BARE_TOKEN_CALL, Harness, FAKE_ENV, STUB_GWS, WRAPPER, credential, fields, write_stub
+from support import (ACCOUNTS, BARE_TOKEN_CALL, FAKE_ENV, GWSCLI_WRAPPER, STUB_GWS, STUB_GWSCLI, WRAPPER, Harness,
+                     TokenEndpoint, credential, fields, logging_stub, refreshable, secrets_cmd, write_stub)
 
 
 class Routing(Harness):
@@ -545,6 +552,517 @@ exit {exit_code}''')
         result = self.run_gws({"GWS_ACCOUNT": "plain@example.com"}, args=["auth", "login"])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("ARG=login", result.stdout)
+
+
+# An account held to gwscli: bin/gws refuses it and bin/gwscli runs it.
+WREN = {
+    "description": "Held to gwscli",
+    "cli": "gwscli",
+    "tiers": {
+        "read": {"command": secrets_cmd("GWS_WREN_READ_OAUTH"), "description": "gmail.readonly"},
+        "send": {"command": secrets_cmd("GWS_WREN_SEND_OAUTH"), "description": "gmail.send"},
+    },
+}
+
+
+def pacific_today() -> date:
+    return datetime.now(ZoneInfo("America/Los_Angeles")).date()
+
+
+class GwscliRouting(Harness):
+    """bin/gwscli: Google's gwscli on a named account and tier, and bin/gws refusing an account held to it."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        write_stub(self.stub_dir, "gwscli", STUB_GWSCLI)
+        self.write_accounts({**ACCOUNTS, "wren": WREN})
+        self.endpoint = TokenEndpoint()
+        self.addCleanup(self.endpoint.close)
+        self.env["GWS_ACCOUNTS_TOKEN_URL"] = self.endpoint.url
+        self.requests_file = self.gws_root / "wren" / "gwscli-requests"
+
+    def wren(self, **extra) -> dict:
+        """A call on wren, whose read and send tier commands release refreshable credentials."""
+        return {"GWS_ACCOUNT": "wren", "STUB_VALUE_GWS_WREN_READ_OAUTH": refreshable("wren-read"),
+                "STUB_VALUE_GWS_WREN_SEND_OAUTH": refreshable("wren-send"), **extra}
+
+    def assert_ran_on_the_granted_token(self, result) -> None:
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(fields(result.stdout)["GWSCLI_TOKEN"], TokenEndpoint.ACCESS_TOKEN)
+        self.assertNotIn("LEAKED=", result.stdout)
+        self.assertNotIn("SECRET=", result.stdout)
+
+    def assert_gwscli_refused(self, result, *needles: str) -> None:
+        """Refused before any secret, token exchange, gwscli run or count."""
+        self.assert_fails(result, "gws-accounts: ", *needles)
+        self.assertNotIn("FETCHED=", result.stderr)
+        self.assertEqual(self.endpoint.bodies, [])
+        self.assertFalse(self.requests_file.exists())
+
+    def assert_exchange_failed(self, result, *needles: str) -> None:
+        """The token exchange failed: gwscli never ran, nothing was counted, and no secret was printed."""
+        self.assertEqual(result.returncode, 1, result.stderr)
+        for needle in ("gws-accounts: the token exchange for account wren, tier read ", *needles):
+            self.assertIn(needle, result.stderr)
+        self.assertNotIn("ARG=", result.stdout)
+        for secret in (TokenEndpoint.ACCESS_TOKEN, "wren-read-refresh-token", "wren-read-client-secret"):
+            self.assertNotIn(secret, result.stdout + result.stderr)
+        self.assertFalse(self.requests_file.exists())
+
+    def counts(self, env: dict, *args: str) -> dict:
+        result = self.run_gwscli(env, args=["--count", *args])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    # The token gwscli gets
+
+    def test_json_tier_runs_on_the_access_token_the_endpoint_grants(self):
+        result = self.run_gwscli(self.wren())
+        self.assert_ran_on_the_granted_token(result)
+        self.assertIn("FETCHED=GWS_WREN_READ_OAUTH", result.stderr)
+        self.assertEqual(len(self.endpoint.bodies), 1)
+        self.assertEqual(self.endpoint.form(), {
+            "grant_type": "refresh_token",
+            "client_id": "wren-read-client-id",
+            "client_secret": "wren-read-client-secret",
+            "refresh_token": "wren-read-refresh-token",
+        })
+        self.assertIn("ARG=gmail\nARG=list_labels\n", result.stdout)
+
+    def test_a_call_with_no_tier_runs_on_the_read_tier(self):
+        result = self.run_gwscli(self.wren())
+        self.assert_ran_on_the_granted_token(result)
+        self.assertIn("FETCHED=GWS_WREN_READ_OAUTH", result.stderr)
+        self.assertNotIn("FETCHED=GWS_WREN_SEND_OAUTH", result.stderr)
+        self.assertEqual(self.endpoint.form()["refresh_token"], "wren-read-refresh-token")
+        result = self.run_gwscli(self.wren(GWS_TIER="send"), args=["gmail", "send_message", "--to=a@example.com"])
+        self.assert_ran_on_the_granted_token(result)
+        self.assertIn("FETCHED=GWS_WREN_SEND_OAUTH", result.stderr)
+        self.assertNotIn("FETCHED=GWS_WREN_READ_OAUTH", result.stderr)
+        self.assertEqual(self.endpoint.form()["refresh_token"], "wren-send-refresh-token")
+
+    def test_selected_credential_already_set_is_used_without_the_command(self):
+        result = self.run_gwscli({"GWS_ACCOUNT": "wren", "GWS_WREN_READ_OAUTH": refreshable("caller")})
+        self.assert_ran_on_the_granted_token(result)
+        self.assertNotIn("FETCHED=", result.stderr)
+        self.assertEqual(self.endpoint.form()["refresh_token"], "caller-refresh-token")
+
+    def test_config_dir_selects_the_account(self):
+        for directory in (str(self.gws_root / "wren"), f"{self.gws_root / 'wren'}/"):
+            with self.subTest(directory=directory):
+                result = self.run_gwscli({"GOOGLE_WORKSPACE_CLI_CONFIG_DIR": directory,
+                                          "STUB_VALUE_GWS_WREN_READ_OAUTH": refreshable("wren-read")})
+                self.assert_ran_on_the_granted_token(result)
+                self.assertIn("FETCHED=GWS_WREN_READ_OAUTH", result.stderr)
+
+    def test_no_credential_reaches_an_argument_vector(self):
+        # curl, jq and env log their arguments: the form goes to curl on its stdin, the
+        # credential to jq the same way, and the token to gwscli through the environment.
+        log = self.stub_dir.parent / "arguments"
+        jq = os.path.realpath(self.stub_dir / "jq")
+        (self.stub_dir / "jq").unlink()
+        write_stub(self.stub_dir, "jq", logging_stub(jq))
+        write_stub(self.stub_dir, "curl", logging_stub("/usr/bin/curl"))
+        write_stub(self.stub_dir, "env", FAKE_ENV)
+        for name, env in (("tier command", self.wren()),
+                          ("already set", {"GWS_ACCOUNT": "wren", "GWS_WREN_READ_OAUTH": refreshable("wren-read")})):
+            with self.subTest(name):
+                log.unlink(missing_ok=True)
+                result = self.run_gwscli({**env, "STUB_ARG_LOG": str(log), "STUB_ENV_ARG_LOG": str(log)})
+                self.assert_ran_on_the_granted_token(result)
+                arguments = log.read_text(encoding="utf-8")
+                self.assertIn("--data-binary", arguments)
+                self.assertIn("-u\nGWS_WREN_READ_OAUTH\n", arguments)
+                for secret in ("wren-read-refresh-token", "wren-read-client-secret", "wren-read-client-id",
+                               TokenEndpoint.ACCESS_TOKEN, self.endpoint.bodies[-1]):
+                    self.assertNotIn(secret, arguments)
+
+    def test_bare_token_tier_passes_as_it_is_without_a_token_exchange(self):
+        result = self.run_gwscli({"GWS_ACCOUNT": "wren", "STUB_VALUE_GWS_WREN_READ_OAUTH": "fixture-bearer-value"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(fields(result.stdout)["GWSCLI_TOKEN"], "fixture-bearer-value")
+        self.assertEqual(self.endpoint.bodies, [])
+        self.assertNotIn("LEAKED=", result.stdout)
+
+    def test_an_account_without_the_cli_key_runs_too(self):
+        # "cli" decides only whether bin/gws refuses an account.
+        result = self.run_gwscli(BARE_TOKEN_CALL)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(fields(result.stdout)["GWSCLI_TOKEN"], "fixture-bearer-value")
+
+    def test_no_credential_reaches_gwscli(self):
+        for name, env in (
+            ("tier command", self.wren()),
+            ("already set", {"GWS_ACCOUNT": "wren", "GWS_WREN_READ_OAUTH": refreshable("wren-read")}),
+            ("bare token", {"GWS_ACCOUNT": "wren", "STUB_VALUE_GWS_WREN_READ_OAUTH": "fixture-bearer-value"}),
+        ):
+            with self.subTest(name):
+                result = self.run_gwscli(env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("LEAKED=", result.stdout)
+                self.assertNotIn("SECRET=", result.stdout)
+        # Control: the stub reports a fixture secret that does reach it.
+        result = self.run_gwscli({"UNRELATED": "wren-read-refresh-token"}, args=["--help"])
+        self.assertIn("SECRET=UNRELATED", result.stdout)
+
+    def test_no_token_appears_in_the_calls_output(self):
+        # This gwscli prints no token, so any token in the output came from the wrapper.
+        write_stub(self.stub_dir, "gwscli", 'printf "ARG=%s\\n" "$@"; echo "gwscli-stub: done" >&2')
+        secrets = (TokenEndpoint.ACCESS_TOKEN, "fixture-bearer-value", "wren-read-refresh-token",
+                   "wren-read-client-secret", "caller-refresh-token", "caller-client-secret")
+        for name, env in (
+            ("json tier", self.wren()),
+            ("already set", {"GWS_ACCOUNT": "wren", "GWS_WREN_READ_OAUTH": refreshable("caller")}),
+            ("bare token", {"GWS_ACCOUNT": "wren", "STUB_VALUE_GWS_WREN_READ_OAUTH": "fixture-bearer-value"}),
+        ):
+            with self.subTest(name):
+                result = self.run_gwscli(env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("ARG=list_labels\n", result.stdout)
+                self.assertIn("gwscli-stub: done\n", result.stderr)
+                for secret in secrets:
+                    self.assertNotIn(secret, result.stdout + result.stderr)
+
+    def test_telemetry_is_off_on_every_route(self):
+        for name, env, args in (
+            ("account", self.wren(), None),
+            ("help", {}, ["--help"]),
+            ("no arguments", {}, []),
+            ("version", {}, ["version"]),
+        ):
+            with self.subTest(name):
+                result = self.run_gwscli({**env, "GWSCLI_TELEMETRY_ENABLED": "1"}, args=args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(fields(result.stdout)["TELEMETRY"], "0")
+
+    def test_help_and_version_run_with_no_account_and_no_token(self):
+        for args in (["--help"], [], ["version"]):
+            with self.subTest(args=args):
+                result = self.run_gwscli({"GWSCLI_OAUTH_TOKEN": "caller-token",
+                                          "GWS_WREN_READ_OAUTH": refreshable("wren-read")}, args=args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(fields(result.stdout)["GWSCLI_TOKEN"], "")
+                for arg in args:
+                    self.assertIn(f"ARG={arg}\n", result.stdout)
+                self.assertNotIn("FETCHED=", result.stderr)
+                self.assertNotIn("LEAKED=", result.stdout)
+                self.assertNotIn("SECRET=", result.stdout)
+                self.assertEqual(self.endpoint.bodies, [])
+                self.assertFalse(self.requests_file.exists())
+
+    def test_gwscli_reads_nothing_from_the_callers_stdin(self):
+        # A sensitive action prompts on stderr and reads its approval from stdin.
+        for name, env, args in (("account", self.wren(), None), ("help", {}, ["--help"])):
+            with self.subTest(name):
+                result = self.run_gwscli(env, args=args, stdin="ALLOW_ONCE\n")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(fields(result.stdout)["STDIN"], "")
+        # Control: the stub reads a stdin it is given.
+        proc = subprocess.run([str(self.stub_dir / "gwscli")], input="ALLOW_ONCE\n", capture_output=True, text=True,
+                              env=self.env, timeout=30)
+        self.assertEqual(fields(proc.stdout)["STDIN"], "ALLOW_ONCE")
+
+    def test_output_and_exit_status_pass_through(self):
+        for exit_code in (0, 42):
+            with self.subTest(exit_code=exit_code):
+                result = self.run_gwscli(self.wren(STUB_EXIT=str(exit_code)))
+                self.assertEqual(result.returncode, exit_code, result.stderr)
+                self.assertEqual(fields(result.stdout)["GWSCLI_TOKEN"], TokenEndpoint.ACCESS_TOKEN)
+                self.assertIn("gwscli-stub: done\n", result.stderr)
+
+    def test_argument_with_spaces_survives_the_tier_command(self):
+        result = self.run_gwscli(self.wren(), args=["drive", "search_files", "--query=name contains 'hello there'"])
+        self.assert_ran_on_the_granted_token(result)
+        self.assertIn("ARG=drive\nARG=search_files\nARG=--query=name contains 'hello there'\n", result.stdout)
+
+    # bin/gws and an account held to gwscli
+
+    def test_gws_refuses_an_account_held_to_gwscli_on_every_call(self):
+        wren_dir = self.gws_root / "wren"
+        cases = (
+            ("drive call", {"GWS_ACCOUNT": "wren"}, ["drive", "files", "list"]),
+            ("auth status", {"GWS_ACCOUNT": "wren"}, ["auth", "status"]),
+            ("auth login", {"GWS_ACCOUNT": "wren"}, ["auth", "login"]),
+            ("schema", {"GWS_ACCOUNT": "wren"}, ["schema", "drive.files.list"]),
+            ("no subcommand", {"GWS_ACCOUNT": "wren"}, ["--help"]),
+            ("caller token", {"GWS_ACCOUNT": "wren", "GOOGLE_WORKSPACE_CLI_TOKEN": "preset-token"}, ["drive", "files", "list"]),
+            ("config dir", {"GOOGLE_WORKSPACE_CLI_CONFIG_DIR": str(wren_dir)}, ["drive", "files", "list"]),
+            ("config dir with a slash", {"GOOGLE_WORKSPACE_CLI_CONFIG_DIR": f"{wren_dir}/"}, ["auth", "status"]),
+        )
+        for name, env, args in cases:
+            with self.subTest(name):
+                result = self.run_gws({"STUB_VALUE_GWS_WREN_READ_OAUTH": refreshable("wren-read"), **env}, args=args)
+                self.assert_rejected_before_gws_or_secrets(
+                    result, 1, "account wren is held to gwscli", '"cli": "gwscli"',
+                    "Run the call with gwscli instead: GWS_ACCOUNT=wren gwscli <service> <tool>")
+        # The refusal comes before bin/gws looks for real gws.
+        (self.stub_dir / "gws").unlink()
+        self.assert_rejected_before_gws_or_secrets(self.run_gws({"GWS_ACCOUNT": "wren"}), 1, "held to gwscli")
+        self.assertEqual(self.endpoint.bodies, [])
+        # bin/gwscli runs the same account.
+        self.assert_ran_on_the_granted_token(self.run_gwscli(self.wren()))
+
+    def test_gws_runs_an_account_without_the_key_or_with_cli_gws(self):
+        env = {"GWS_ACCOUNT": "personal", "STUB_VALUE_GWS_PERSONAL_READ_OAUTH": credential("personal-read")}
+        for name, personal in (("no key", ACCOUNTS["personal"]), ("cli gws", {**ACCOUNTS["personal"], "cli": "gws"})):
+            with self.subTest(name):
+                self.write_accounts({**ACCOUNTS, "personal": personal, "wren": WREN})
+                result = self.run_gws(env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('"id": "personal-read"', result.stdout)
+
+    def test_gws_lists_an_account_held_to_gwscli_as_such(self):
+        result = self.run_gws()
+        self.assert_fails(result, "no account selected",
+                          "  wren: Held to gwscli\n      cli: gwscli: bin/gws refuses it; run it with gwscli\n")
+
+    def test_an_invalid_cli_value_is_an_accounts_file_error(self):
+        for value in ("gcloud", "", 1, None, ["gwscli"]):
+            with self.subTest(value=value):
+                self.write_accounts({"a": {"cli": value, "tiers": {"read": {"command": secrets_cmd("GWS_A_READ_OAUTH")}}}})
+                for run in (self.run_gws, self.run_gwscli):
+                    result = run({"GWS_ACCOUNT": "a", "STUB_VALUE_GWS_A_READ_OAUTH": "fixture-bearer-value"})
+                    self.assert_rejected_before_gws_or_secrets(result, 1, 'account a: cli must be "gws" or "gwscli"')
+
+    def test_an_accounts_file_error_is_reported_as_before_for_a_held_account(self):
+        cases = {
+            "not json": ("{", "not valid JSON"),
+            "another account's error": ({"wren": WREN, "b": {"tiers": {}}}, "account b: tiers must be a non-empty object"),
+        }
+        for name, (accounts, needle) in cases.items():
+            with self.subTest(name):
+                self.write_accounts(accounts)
+                result = self.run_gws({"GWS_ACCOUNT": "wren"})
+                self.assert_rejected_before_gws_or_secrets(result, 1, needle)
+                self.assertNotIn("held to gwscli", result.stderr)
+
+    # Errors
+
+    def test_no_account_lists_every_account(self):
+        self.assert_gwscli_refused(self.run_gwscli(), "no account selected", "personal: Personal Gmail",
+                                   "wren: Held to gwscli", "GWS_TIER=send: gmail.send")
+
+    def test_unknown_account_lists_accounts(self):
+        self.assert_gwscli_refused(self.run_gwscli({"GWS_ACCOUNT": "nobody"}), "account 'nobody' is not in", "wren")
+
+    def test_account_without_tiers_is_refused(self):
+        self.assert_gwscli_refused(self.run_gwscli({"GWS_ACCOUNT": "plain@example.com"}),
+                                   "account plain@example.com has no tiers", "one sign-in per OS user")
+
+    def test_unknown_tier_lists_the_account_tiers(self):
+        self.assert_gwscli_refused(self.run_gwscli(self.wren(GWS_TIER="admin")),
+                                   "no tier 'admin'", "GWS_TIER=read", "GWS_TIER=send")
+
+    def test_account_without_a_read_tier_needs_a_tier(self):
+        self.assert_gwscli_refused(self.run_gwscli({"GWS_ACCOUNT": "sendonly"}), "no read tier", "GWS_TIER=send")
+        result = self.run_gwscli({"GWS_ACCOUNT": "sendonly", "GWS_TIER": "send",
+                                  "STUB_VALUE_GWS_SENDONLY_SEND_OAUTH": refreshable("sendonly")})
+        self.assert_ran_on_the_granted_token(result)
+
+    def test_a_config_dir_outside_the_accounts_is_refused(self):
+        for env in ({"GOOGLE_WORKSPACE_CLI_CONFIG_DIR": "/tmp/some-store"},
+                    {"GWS_ACCOUNT": "wren", "GOOGLE_WORKSPACE_CLI_CONFIG_DIR": "/tmp/some-store"}):
+            with self.subTest(env=env):
+                self.assert_gwscli_refused(self.run_gwscli(env), "runs only on an account listed", "/tmp/some-store")
+
+    def test_a_credential_for_an_unselected_tier_is_refused(self):
+        result = self.run_gwscli({"GWS_ACCOUNT": "wren", "GWS_WREN_SEND_OAUTH": refreshable("wren-send")})
+        self.assert_gwscli_refused(result, "GWS_WREN_SEND_OAUTH is set", "GWS_WREN_READ_OAUTH")
+
+    def test_tier_command_that_never_runs_gwscli_is_loud(self):
+        for command, needle in ((["true"], "exited 0 without running gwscli"),
+                                (["env"], "ran gwscli without setting GWS_A_READ_OAUTH"),
+                                (["sh", "-c", "exit 7"], "failed (exit 7) before running gwscli")):
+            with self.subTest(command=command):
+                self.write_accounts({"a": {"tiers": {"read": {"command": command}}}})
+                self.assert_gwscli_refused(self.run_gwscli({"GWS_ACCOUNT": "a"}), needle)
+
+    def test_a_refused_token_exchange_names_the_cause(self):
+        self.endpoint.status = 400
+        self.endpoint.body = json.dumps({"error": "invalid_grant", "error_description": "Token has been expired or revoked.",
+                                         "access_token": TokenEndpoint.ACCESS_TOKEN})
+        result = self.run_gwscli(self.wren())
+        self.assert_exchange_failed(result, "failed: HTTP 400 invalid_grant: Token has been expired or revoked.")
+        self.assertEqual(len(self.endpoint.bodies), 1)
+
+    def test_an_error_answer_that_is_not_json_names_its_status(self):
+        self.endpoint.status = 503
+        self.endpoint.body = f"<html>{TokenEndpoint.ACCESS_TOKEN}</html>"
+        self.assert_exchange_failed(self.run_gwscli(self.wren()), "failed: HTTP 503\n")
+
+    def test_an_unreachable_token_endpoint_is_loud(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            url = f"http://127.0.0.1:{listener.getsockname()[1]}/token"
+        self.assert_exchange_failed(self.run_gwscli(self.wren(GWS_ACCOUNTS_TOKEN_URL=url)),
+                                    f"could not reach {url} (curl exit ")
+
+    def test_a_grant_without_an_access_token_is_loud(self):
+        for body in ({"token_type": "Bearer", "expires_in": 3599}, {"access_token": ""}, {"access_token": "two words"}):
+            with self.subTest(body=body):
+                self.endpoint.body = json.dumps(body)
+                self.assert_exchange_failed(self.run_gwscli(self.wren()), "answered HTTP 200 without an access_token")
+
+    def test_a_json_credential_missing_a_field_is_refused_before_the_exchange(self):
+        for field in ("refresh_token", "client_id", "client_secret"):
+            for missing in ("absent", "empty"):
+                with self.subTest(field=field, missing=missing):
+                    value = json.loads(refreshable("wren-read"))
+                    if missing == "absent":
+                        del value[field]
+                    else:
+                        value[field] = ""
+                    result = self.run_gwscli({"GWS_ACCOUNT": "wren", "STUB_VALUE_GWS_WREN_READ_OAUTH": json.dumps(value)})
+                    self.assert_fails(result, f"GWS_WREN_READ_OAUTH is missing a non-empty {field}")
+                    self.assertEqual(self.endpoint.bodies, [])
+                    for secret in ("wren-read-refresh-token", "wren-read-client-secret"):
+                        self.assertNotIn(secret, result.stderr)
+
+    def test_invalid_tier_values_are_refused_without_echoing_them(self):
+        for value in ("fixture bearer value", "fixture\nbearer\nvalue", "{not-json", "  \t ", "\n  {not-json",
+                      '{"client_id": "x"} {"client_id": "y"}'):
+            with self.subTest(value=value):
+                result = self.run_gwscli({"GWS_ACCOUNT": "wren", "STUB_VALUE_GWS_WREN_READ_OAUTH": value})
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("gws-accounts: GWS_WREN_READ_OAUTH ", result.stderr)
+                self.assertNotIn("ARG=", result.stdout)
+                self.assertNotIn(value, result.stdout + result.stderr)
+                self.assertEqual(self.endpoint.bodies, [])
+
+    def test_a_token_url_off_this_host_is_refused_before_any_secret(self):
+        for url in ("https://oauth2.example.com/token", "http://127.0.0.1:80@evil.example/token",
+                    "http://localhost.evil.example:80/token", "http://127.0.0.1/token", "http://127.0.0.1:8080token"):
+            with self.subTest(url=url):
+                self.assert_gwscli_refused(self.run_gwscli(self.wren(GWS_ACCOUNTS_TOKEN_URL=url)),
+                                           f"GWS_ACCOUNTS_TOKEN_URL={url} is not")
+
+    def test_gwscli_auth_is_refused(self):
+        for env in ({}, self.wren()):
+            for args in (["auth", "login"], ["auth", "status"]):
+                with self.subTest(env=env, args=args):
+                    self.assert_gwscli_refused(self.run_gwscli(env, args=args), "does not run gwscli auth")
+
+    def test_oauth_token_flag_is_refused(self):
+        for args in (["gmail", "list_labels", "--oauth_token=caller-token"],
+                     ["--oauth_token", "caller-token", "gmail", "list_labels"], ["--oauth_token=caller-token", "--help"]):
+            with self.subTest(args=args):
+                result = self.run_gwscli(self.wren(), args=args)
+                self.assert_gwscli_refused(result, "--oauth_token would run the call on a token other than")
+                self.assertNotIn("caller-token", result.stderr)
+
+    def test_missing_real_gwscli_is_loud(self):
+        (self.stub_dir / "gwscli").unlink()
+        for args in (None, ["--help"]):
+            with self.subTest(args=args):
+                result = self.run_gwscli(self.wren(), args=args)
+                self.assertEqual(result.returncode, 127, result.stderr)
+                self.assertIn("gws-accounts: the real gwscli is not on PATH "
+                              "(https://developers.google.com/workspace/guides/workspace-cli)", result.stderr)
+                self.assertNotIn("FETCHED=", result.stderr)
+                self.assertEqual(self.endpoint.bodies, [])
+                self.assertFalse(self.requests_file.exists())
+
+    def test_every_copy_of_the_wrapper_on_path_is_skipped(self):
+        copy_dir = self.stub_dir.parent / "copy"
+        copy_dir.mkdir()
+        shutil.copy(GWSCLI_WRAPPER, copy_dir / "gwscli")
+        result = self.run_gwscli(self.wren(PATH=f"{copy_dir}:{self.stub_dir}:/usr/bin:/bin"))
+        self.assert_ran_on_the_granted_token(result)
+
+    def test_runs_through_a_symlink_and_needs_bin_gws_beside_it(self):
+        linked = self.stub_dir.parent / "linked"
+        linked.mkdir()
+        (linked / "gwscli").symlink_to(GWSCLI_WRAPPER)
+        self.assert_ran_on_the_granted_token(self.run_gwscli(self.wren(), wrapper=linked / "gwscli"))
+        alone = self.stub_dir.parent / "alone"
+        alone.mkdir()
+        shutil.copy(GWSCLI_WRAPPER, alone / "gwscli")
+        result = self.run_gwscli(self.wren(), wrapper=alone / "gwscli")
+        self.assert_fails(result, f"gws-accounts: {alone / 'gws'} is missing")
+        self.assertNotIn("FETCHED=", result.stderr)
+        self.assertEqual(len(self.endpoint.bodies), 1)
+
+    # Request counts
+
+    def requests_lines(self) -> list[str]:
+        return self.requests_file.read_text(encoding="utf-8").splitlines()
+
+    def test_each_call_adds_its_daily_request_cost(self):
+        today = pacific_today().isoformat()
+        for args in (["gmail", "list_labels"], ["gmail", "search_threads", "--query=from:a@example.com"],
+                     ["gmail", "list_drafts"], ["drive", "search_files"]):
+            with self.subTest(args=args):
+                result = self.run_gwscli(self.wren(), args=args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.requests_lines(), [f"{today}\tgmail\t21", f"{today}\tdrive\t1"])
+        self.assertEqual(stat.S_IMODE(self.requests_file.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.requests_file.parent.stat().st_mode), 0o700)
+        self.assertEqual(self.counts({"GWS_ACCOUNT": "wren"}),
+                         {"date": today, "accounts": {"wren": {"gmail": 21, "drive": 1}}})
+
+    def test_count_of_another_date_needs_no_gwscli(self):
+        (self.stub_dir / "gwscli").unlink()
+        self.requests_file.parent.mkdir(mode=0o700)
+        earlier = (pacific_today() - timedelta(days=30)).isoformat()
+        self.requests_file.write_text(f"{earlier}\tgmail\t5\n{earlier}\tcalendar\t2\n", encoding="utf-8")
+        self.assertEqual(self.counts({"GWS_ACCOUNT": "wren"}, earlier),
+                         {"date": earlier, "accounts": {"wren": {"gmail": 5, "calendar": 2}}})
+        self.assertEqual(self.counts({"GOOGLE_WORKSPACE_CLI_CONFIG_DIR": str(self.gws_root / "wren")}, "2000-01-01"),
+                         {"date": "2000-01-01", "accounts": {"wren": {}}})
+
+    def test_count_with_no_account_selected_prints_every_account(self):
+        today = pacific_today().isoformat()
+        self.assertEqual(self.run_gwscli(self.wren()).returncode, 0)
+        result = self.run_gwscli(BARE_TOKEN_CALL, args=["drive", "search_files"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.counts({}), {"date": today, "accounts": {
+            "personal": {"drive": 1}, "work@example.com": {}, "sendonly": {}, "plain@example.com": {},
+            "wren": {"gmail": 1}}})
+
+    def test_a_call_drops_counts_older_than_the_kept_window(self):
+        today = pacific_today()
+        kept = (today - timedelta(days=30)).isoformat()
+        dropped = (today - timedelta(days=90)).isoformat()
+        self.requests_file.parent.mkdir(mode=0o700)
+        self.requests_file.write_text(f"{dropped}\tdrive\t7\n{kept}\tgmail\t5\n", encoding="utf-8")
+        result = self.run_gwscli(self.wren())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.requests_lines(), [f"{kept}\tgmail\t5", f"{today.isoformat()}\tgmail\t1"])
+
+    def test_a_call_the_wrapper_refuses_adds_nothing(self):
+        for name, env, args in (
+            ("unknown tier", self.wren(GWS_TIER="admin"), None),
+            ("invalid bare token", {"GWS_ACCOUNT": "wren", "STUB_VALUE_GWS_WREN_READ_OAUTH": "two words"}, None),
+            ("oauth_token flag", self.wren(), ["gmail", "list_labels", "--oauth_token=x"]),
+        ):
+            with self.subTest(name):
+                result = self.run_gwscli(env, args=args)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertFalse(self.requests_file.exists())
+        self.endpoint.status = 400
+        self.assertEqual(self.run_gwscli(self.wren()).returncode, 1)
+        self.assertFalse(self.requests_file.exists())
+
+    def test_a_count_that_cannot_be_written_stops_the_call(self):
+        with self.subTest("unreadable count file"):
+            self.requests_file.parent.mkdir(mode=0o700)
+            self.requests_file.write_text("not a count\n", encoding="utf-8")
+            result = self.run_gwscli(self.wren())
+            self.assert_fails(result, f"{self.requests_file} line 1 is not DATE<TAB>PRODUCT<TAB>COUNT",
+                              "could not add this call to the request count of account wren, so gwscli did not run")
+            self.requests_file.unlink()
+        with self.subTest("count file is a directory"):
+            self.requests_file.mkdir()
+            self.assert_fails(self.run_gwscli(self.wren()), "could not add this call to the request count")
+
+    def test_count_refuses_a_bad_date_or_account(self):
+        for args, needle in ((["2026-1-02"], "YYYY-MM-DD, got '2026-1-02'"), (["today"], "YYYY-MM-DD"),
+                             (["2026-01-02", "extra"], "at most one argument")):
+            with self.subTest(args=args):
+                self.assert_fails(self.run_gwscli({"GWS_ACCOUNT": "wren"}, args=["--count", *args]), needle)
+        self.assert_fails(self.run_gwscli({"GWS_ACCOUNT": "nobody"}, args=["--count"]), "account 'nobody' is not in")
+        self.assert_fails(self.run_gwscli({"GOOGLE_WORKSPACE_CLI_CONFIG_DIR": "/tmp/some-store"}, args=["--count"]),
+                          "runs only on an account listed")
 
 
 if __name__ == "__main__":

@@ -1,10 +1,12 @@
-"""Shared harness for the bin/gws tests: stubs, fixtures and the Harness base class.
+"""Shared harness for the bin/gws and bin/gwscli tests: stubs, fixtures and the Harness base class.
 
 Each test gets a scratch HOME holding ~/.config/gws/accounts.json and a stub
 directory first on PATH. The stub `gws` stands in for real gws and prints the
 environment it was given; `fake-secrets KEY -- cmd` injects KEY from
 STUB_VALUE_<KEY>, the way a secret runner does. The rest of PATH is /usr/bin
 and /bin only, so on macOS the wrapper runs under the system bash 3.2.
+STUB_GWSCLI stands in for real gwscli, and TokenEndpoint for Google's OAuth
+token endpoint, which bin/gwscli reaches through GWS_ACCOUNTS_TOKEN_URL.
 """
 
 import json
@@ -15,10 +17,14 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 WRAPPER = Path(__file__).resolve().parent.parent / "bin" / "gws"
+GWSCLI_WRAPPER = WRAPPER.parent / "gwscli"
 
 STUB_GWS = r"""echo "TOKEN=${GOOGLE_WORKSPACE_CLI_TOKEN:-}"
 echo "FILE=${GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE:-}"
@@ -96,6 +102,32 @@ done
 echo "hand-back: no gws on PATH" >&2
 exit 127"""
 
+# Stands in for real gwscli: prints the token it was given, the telemetry setting, what it
+# read from stdin and its arguments. LEAKED names each credential variable that reached it,
+# and SECRET each variable whose value holds a fixture refresh token, client id or client
+# secret; the tests' own STUB_ settings, which hand those to fake-secrets, are left out.
+STUB_GWSCLI = r"""echo "GWSCLI_TOKEN=${GWSCLI_OAUTH_TOKEN:-}"
+echo "TELEMETRY=${GWSCLI_TELEMETRY_ENABLED-unset}"
+echo "STDIN=$(cat)"
+printf 'ARG=%s\n' "$@"
+for v in $(compgen -v); do
+  case "$v" in
+    GWS_*_OAUTH|GWS_ACCOUNTS_REENTRY) if [ -n "${!v:-}" ]; then echo "LEAKED=$v"; fi ;;
+  esac
+done
+for v in $(compgen -e); do
+  case "$v" in STUB_*) continue ;; esac
+  case "${!v}" in *-refresh-token*|*-client-secret*|*-client-id*) echo "SECRET=$v" ;; esac
+done
+echo "gwscli-stub: done" >&2
+exit "${STUB_EXIT:-0}"
+"""
+
+
+def logging_stub(target: str) -> str:
+    """A stub that appends its arguments to $STUB_ARG_LOG, one per line, then execs TARGET."""
+    return f'printf \'%s\\n\' "$@" >>"$STUB_ARG_LOG"\nexec "{target}" "$@"'
+
 
 def secrets_cmd(key: str) -> list[str]:
     return ["fake-secrets", key, "--"]
@@ -127,6 +159,16 @@ def credential(tag: str) -> str:
     )
 
 
+def refreshable(tag: str) -> str:
+    """An authorized_user JSON credential with a refresh token, which bin/gwscli trades for an access token."""
+    return json.dumps({
+        "type": "authorized_user",
+        "client_id": f"{tag}-client-id",
+        "client_secret": f"{tag}-client-secret",
+        "refresh_token": f"{tag}-refresh-token",
+    })
+
+
 def write_stub(directory: Path, name: str, body: str) -> Path:
     path = directory / name
     path.write_text(f"#!/bin/bash\n{body}\n", encoding="utf-8")
@@ -141,6 +183,49 @@ def fields(stdout: str) -> dict[str, str]:
         if sep and key.isupper() and key not in out:
             out[key] = value
     return out
+
+
+class TokenEndpoint:
+    """A stub OAuth token endpoint on 127.0.0.1 that records each POST body and answers with
+    `status` and `body`, by default a grant of ACCESS_TOKEN."""
+
+    ACCESS_TOKEN = "fixture-access-token"
+
+    def __init__(self) -> None:
+        self.bodies: list[str] = []
+        self.status = 200
+        self.body = json.dumps({"access_token": self.ACCESS_TOKEN, "expires_in": 3599, "token_type": "Bearer",
+                                "scope": "https://www.googleapis.com/auth/gmail.readonly"})
+        endpoint = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                endpoint.bodies.append(self.rfile.read(length).decode("utf-8"))
+                payload = endpoint.body.encode("utf-8")
+                self.send_response(endpoint.status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format, *args) -> None:
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server.server_address[1]}/token"
+
+    def form(self, index: int = -1) -> dict[str, str]:
+        """The form fields of POST number INDEX."""
+        return dict(urllib.parse.parse_qsl(self.bodies[index], keep_blank_values=True, strict_parsing=True))
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
 
 
 class Harness(unittest.TestCase):
@@ -172,11 +257,20 @@ class Harness(unittest.TestCase):
         (self.gws_root / "accounts.json").write_text(text, encoding="utf-8")
 
     def run_gws(self, env=None, args=None, cwd=None, wrapper=None) -> subprocess.CompletedProcess:
+        return self.run_wrapper(wrapper or WRAPPER, ["drive", "files", "list"] if args is None else args, env, cwd)
+
+    def run_gwscli(self, env=None, args=None, stdin="", wrapper=None) -> subprocess.CompletedProcess:
+        """Run bin/gwscli with STDIN on a pipe, so a gwscli that read it would get it, not block."""
+        return self.run_wrapper(wrapper or GWSCLI_WRAPPER, ["gmail", "list_labels"] if args is None else args,
+                                env, None, stdin)
+
+    def run_wrapper(self, wrapper, args, env, cwd, stdin=None) -> subprocess.CompletedProcess:
         # A session of its own, so a wrapper that loops fails the test at the timeout and leaves
         # no process behind, even where the loop runs in a child of the wrapper. The scratch
         # root is the default working directory, so no .env above the checkout reaches a test.
         proc = subprocess.Popen(
-            [str(wrapper or WRAPPER), *(args if args is not None else ["drive", "files", "list"])],
+            [str(wrapper), *args],
+            stdin=None if stdin is None else subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -185,7 +279,7 @@ class Harness(unittest.TestCase):
             start_new_session=True,
         )
         try:
-            out, err = proc.communicate(timeout=30)
+            out, err = proc.communicate(input=stdin, timeout=30)
         except subprocess.TimeoutExpired:
             os.killpg(proc.pid, signal.SIGKILL)
             proc.communicate()
