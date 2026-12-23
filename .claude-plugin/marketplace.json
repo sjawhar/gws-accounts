@@ -5,7 +5,7 @@
     {
       "name": "gws-accounts",
       "source": "./",
-      "description": "Google Workspace through gws with named accounts and least-privilege credential tiers"
+      "description": "Google Workspace through gws and Google's gwscli with named accounts and least-privilege credential tiers"
     }
   ]
 }
