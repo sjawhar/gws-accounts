@@ -97,7 +97,7 @@ The skill installs per agent:
 
 A call selects an account the way gws selects a store: `GOOGLE_WORKSPACE_CLI_CONFIG_DIR="$HOME/.config/gws/<name>"`. `GWS_ACCOUNT=<name>` is shorthand for the same thing. With neither, the call fails and lists the accounts; there is no default account.
 
-- `GOOGLE_WORKSPACE_CLI_CONFIG_DIR` pointing at any other directory runs gws on that store with no credential injected, even when `GWS_ACCOUNT` is also set. It and `GWS_ACCOUNT` naming two different accounts is an error.
+- `GOOGLE_WORKSPACE_CLI_CONFIG_DIR` pointing at any other directory runs gws on that store with no credential injected, even when `GWS_ACCOUNT` is also set: it selects no account, so an account held to gwscli does not stop it. It and `GWS_ACCOUNT` naming two different accounts is an error. Such a store is for minting a tier's credential and for accounts without `"cli": "gwscli"`; it is no way to run gws on an account held to gwscli, whose calls all go through `gwscli`.
 - `GOOGLE_WORKSPACE_CLI_TOKEN` or `GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE` set by the caller, `gws schema`, and calls with no subcommand (`gws --help`) run gws directly, unless the call selects an account held to gwscli.
 
 ## Tiers
