@@ -984,12 +984,23 @@ class GwscliRouting(Harness):
         for args, flag in ((["--query", "help", "gmail", "search_threads"], "--query"),
                            (["--oauth_client_file", "skills", "auth", "setup"], "--oauth_client_file"),
                            (["gmail", "--query", "x", "search_threads"], "--query"),
-                           (["gmail", "-q", "x", "search_threads"], "-q")):
+                           (["gmail", "-q", "x", "search_threads"], "-q"),
+                           (["drive", "-o", "out.txt", "download_file_content"], "-o")):
             with self.subTest(args=args):
-                self.assert_gwscli_refused(self.run_gwscli(self.wren(), args=args),
-                                           f"'{flag}' before the gwscli tool needs its value joined to it ({flag}=value)")
+                result = self.run_gwscli(self.wren(), args=args)
+                self.assert_gwscli_refused(result, f"'{flag}' before the gwscli tool: write the flag's long name as "
+                                                   "--flag=value, or put the flag after the tool.")
+                self.assertNotIn(f"{flag}=value", result.stderr)
         self.assert_gwscli_refused(self.run_gwscli(self.wren(), args=["--", "gmail", "list_labels"]),
                                    "'--' cannot come before the gwscli tool")
+
+    def test_an_empty_argument_before_the_tool_is_refused(self):
+        # gwscli skips an empty word when it looks for the command, so it would run auth, or
+        # another tool, than the wrapper reads.
+        for args in (["", "auth", "status"], ["", "auth", "logout"], ["gmail", "", "search_threads"]):
+            with self.subTest(args=args):
+                self.assert_gwscli_refused(self.run_gwscli(self.wren(), args=args),
+                                           "an empty argument before the gwscli tool: gwscli skips it")
 
     def test_a_joined_flag_or_help_before_the_tool_runs(self):
         today = pacific_today().isoformat()

@@ -2,7 +2,7 @@
 
 This is the gwscli command for each task the skill teaches for gws. Every command runs through the gws-accounts wrapper, so each names an account, and a write names the tier whose credential grants it. The tier names below are the usual ones (`read`, `modify`, `send`, `write`); the wrapper's `no account selected` error lists each account's own tiers with what they grant. The flags are those of gwscli 1.0.24.
 
-- Write each flag as `--flag=value`. Before the tool, the wrapper refuses a space-separated one.
+- Write each flag as `--flag=value`. Before the tool, the wrapper refuses a space-separated one, a short one such as `-o`, and an empty argument.
 - An array flag (`stringArray` in `--help`) takes one item per use: repeat it, as in `--to=a@example.com --to=b@example.com`.
 - A flag that `--help` marks "(JSON formatted string)" takes one JSON object.
 - `GWS_ACCOUNT=<account> gwscli <service> --help` lists a service's tools, `gwscli <service> <tool> --help` a tool's flags, and `--help --show-scopes` the scopes a tool accepts. The wrapper counts each of these like a call of the tool.

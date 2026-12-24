@@ -374,7 +374,6 @@ exec_real() {
 
 # gws parses its first non-flag argument as the service (`gws --format json
 # auth status` is an error), so these agree with gws about the subcommand.
-# gwscli reads the same two as its service and tool.
 first_arg() {
     local arg
     for arg in "$@"; do

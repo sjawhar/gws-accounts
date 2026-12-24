@@ -82,11 +82,10 @@ print_counts() {
 }
 
 count_request() {
-    # Add this call's daily request cost to ACCOUNT's count for service $1 on
-    # today's Pacific date: 10 for the Gmail tools Google bills at 10, else 1.
-    local product="$1" tool cost=1
-    shift
-    tool="$(second_arg "$@")"
+    # Add the daily request cost of tool $2 to ACCOUNT's count for service $1
+    # on today's Pacific date: 10 for the Gmail tools Google bills at 10,
+    # else 1.
+    local product="$1" tool="$2" cost=1
     if [[ "$product" == gmail && ( "$tool" == search_threads || "$tool" == list_drafts ) ]]; then
         cost=10
     fi
@@ -147,25 +146,26 @@ exec_gwscli() {
 
 run_gwscli_on_credential() {
     # Run real gwscli $1 on the access token of tier $3's credential, the
-    # variable $2, counting the call under service $4: an authorized_user JSON
-    # credential is traded for one, and a bare token passes as it is. The
-    # token goes through this process's environment, never as an argument.
-    local real="$1" key="$2" tier="$3" service="$4"
-    shift 4
+    # variable $2, counting the call under service $4 and tool $5: an
+    # authorized_user JSON credential is traded for one, and a bare token
+    # passes as it is. The token goes through this process's environment,
+    # never as an argument.
+    local real="$1" key="$2" tier="$3" service="$4" tool="$5"
+    shift 5
     classify_credential "$key"
     if [[ "$CREDENTIAL_KIND" == json ]]; then
         exchange_refresh_token "$key" "$tier"
     else
         ACCESS_TOKEN="${!key}"
     fi
-    count_request "$service" "$@"
+    count_request "$service" "$tool"
     export GWSCLI_OAUTH_TOKEN="$ACCESS_TOKEN"
     exec_gwscli "$real" "$@"
 }
 
 gwscli_main() {
     PROGRAM=gwscli
-    local real_gwscli cmd arg words=0 name_re='^[A-Za-z0-9_.-]+$'
+    local real_gwscli service="" tool="" arg name_re='^[A-Za-z0-9_.-]+$'
     read_handed
     if [[ "${1:-}" == --count ]]; then
         shift
@@ -178,38 +178,42 @@ gwscli_main() {
                 die "--oauth_token would run the call on a token other than the one the account's tier releases. Drop it: bin/gwscli gives gwscli that tier's token itself." ;;
         esac
     done
-    # gwscli reads a flag before the tool, space-separated, as taking the next
-    # word for its value, so that word would not be the service or tool this
-    # wrapper reads (first_arg, second_arg). Up to the tool, a flag must be
-    # -h, --help or --flag=value.
+    # The service and tool are the first two words. gwscli reads the same two
+    # only when each flag before the tool carries its value (--flag=value)
+    # and no word there is empty: it takes the word after a space-separated
+    # flag as that flag's value, and it skips an empty word.
     for arg in "$@"; do
         case "$arg" in
             -h | --help | --?*=*) ;;
             --) die "'--' cannot come before the gwscli tool: bin/gwscli would read the service and tool apart from gwscli. Drop it." ;;
-            -*) die "'$arg' before the gwscli tool needs its value joined to it ($arg=value), or put it after the tool: gwscli would read the next word as its value" ;;
+            -*) die "'$arg' before the gwscli tool: write the flag's long name as --flag=value, or put the flag after the tool. gwscli would read the next word as its value." ;;
+            '') die "an empty argument before the gwscli tool: gwscli skips it, so it would read another command than this wrapper. Drop it." ;;
             *)
-                words=$((words + 1))
-                (( words < 2 )) || break
+                if [[ -z "$service" ]]; then
+                    service="$arg"
+                else
+                    tool="$arg"
+                    break
+                fi
                 ;;
         esac
     done
     real_gwscli="$(find_real gwscli "$GWSCLI_INSTALL")"
-    cmd="$(first_arg "$@")"
 
     # A call with no service only prints help, and gwscli's utility commands
     # (help, its command list, terms and privacy URLs, its skills, its
     # telemetry and logging settings, its version) reach no account's data:
     # none needs an account, and none gets a token.
-    case "$cmd" in
+    case "$service" in
         "" | version | help | commands | terms | privacy | skills | logging)
             unset GWSCLI_OAUTH_TOKEN
             exec_gwscli "$real_gwscli" "$@"
             ;;
     esac
-    [[ "$cmd" != auth ]] ||
+    [[ "$service" != auth ]] ||
         die "bin/gwscli does not run gwscli auth. It gives gwscli each call's token from the account's tier, and a gwscli auth sign-in is one per OS user, which every account would share."
     # The service names the count the call adds to.
-    [[ "$cmd" =~ $name_re ]] || die "'$cmd' is not a gwscli service name"
+    [[ "$service" =~ $name_re ]] || die "'$service' is not a gwscli service name"
 
     resolve_selection
     case "$SELECTION" in
@@ -224,7 +228,7 @@ gwscli_main() {
     require_known_tier
     tier_route "$TIER_KEY" "$tier"
     [[ "$ROUTE" != release ]] || run_tier_command "$tier" "$@"
-    run_gwscli_on_credential "$real_gwscli" "$TIER_KEY" "$tier" "$cmd" "$@"
+    run_gwscli_on_credential "$real_gwscli" "$TIER_KEY" "$tier" "$service" "$tool" "$@"
 }
 
 gwscli_main "$@"
