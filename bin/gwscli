@@ -78,7 +78,7 @@ print_counts() {
         | reduce ($counts | split("\n") | .[] | select(. != "") | split("\t")) as [$index, $product, $count]
             (reduce $names[] as $name ({}; .[$name] = {});
              .[$names[$index | tonumber]][$product] += ($count | tonumber))
-        | {date: $date, accounts: .}' --args ${names[@]+"${names[@]}"}
+        | {date: $date, accounts: .}' --args -- ${names[@]+"${names[@]}"}
 }
 
 count_request() {
@@ -181,12 +181,16 @@ gwscli_main() {
     real_gwscli="$(find_real gwscli "$GWSCLI_INSTALL")"
     cmd="$(first_arg "$@")"
 
-    # A call with no service only prints help, and `gwscli version` its
-    # version: neither needs an account, and neither gets a token.
-    if [[ -z "$cmd" || "$cmd" == version ]]; then
-        unset GWSCLI_OAUTH_TOKEN
-        exec_gwscli "$real_gwscli" "$@"
-    fi
+    # A call with no service only prints help, and gwscli's utility commands
+    # (help, its command list, terms and privacy URLs, its skills, its
+    # telemetry and logging settings, its version) reach no account's data:
+    # none needs an account, and none gets a token.
+    case "$cmd" in
+        "" | version | help | commands | terms | privacy | skills | logging)
+            unset GWSCLI_OAUTH_TOKEN
+            exec_gwscli "$real_gwscli" "$@"
+            ;;
+    esac
     [[ "$cmd" != auth ]] ||
         die "bin/gwscli does not run gwscli auth. It gives gwscli each call's token from the account's tier, and a gwscli auth sign-in is one per OS user, which every account would share."
     # The service names the count the call adds to.

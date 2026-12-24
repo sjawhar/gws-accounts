@@ -484,38 +484,45 @@ $(list_tiers "$ACCOUNT")"
 }
 
 refuse_account_held_to_gwscli() {
-    # bin/gws refuses, on every call, an account that accounts.json holds to
-    # gwscli ("cli": "gwscli") when the call selects it as resolve_selection
-    # does: GOOGLE_WORKSPACE_CLI_CONFIG_DIR naming its directory, or
-    # GWS_ACCOUNT naming it while that variable is unset or names the same
-    # directory. A store outside the accounts wins over GWS_ACCOUNT, so a
-    # login minted into a throwaway store still runs. A name that is not an
-    # account name, and an accounts file with an error, are left to the
+    # bin/gws refuses, on every call, the account the call selects
+    # (SELECTED_NAME) when its entry in accounts.json holds it to gwscli
+    # ("cli": "gwscli"), whatever the rest of the file holds. A name that is
+    # not an account name, and a file that is not valid JSON, are left to the
     # checks that report them.
-    local short="${GWS_ACCOUNT:-}" held
-    split_config_dir
-    [[ -z "$CONFIG_DIR" || "$CONFIG_DIR" == "$ACCOUNTS_ROOT/$short" ]] || short=""
-    [[ -n "$short$CONFIG_DIR_ACCOUNT" && -f "$ACCOUNTS_FILE" ]] || return 0
+    local held
+    selection_names
+    case "$SELECTED_NAME" in
+        "" | */* | . | ..) return 0 ;;
+    esac
+    [[ -f "$ACCOUNTS_FILE" ]] || return 0
     require_command jq
-    held="$(jq -r --arg short "$short" --arg dir_account "$CONFIG_DIR_ACCOUNT" "${JQ_DEFS}"'
-        . as $f
-        | select(isempty(errors))
-        | first(($short, $dir_account) | . as $name | select($f[$name].cli == "gwscli") | $name)' \
+    held="$(jq -r --arg name "$SELECTED_NAME" '
+        if type == "object" and (.[$name] | type) == "object" and .[$name].cli == "gwscli" then $name else empty end' \
         "$ACCOUNTS_FILE" 2>/dev/null)" || return 0
     [[ -n "$held" ]] || return 0
     die "account $held is held to gwscli (\"cli\": \"gwscli\" in $ACCOUNTS_FILE): from 2027-02-01 Google lets AI agents reach Workspace data only through its MCP servers or gwscli. Run the call with gwscli instead: GWS_ACCOUNT=$(printf '%q' "$held") gwscli <service> <tool>"
 }
 
-split_config_dir() {
+selection_names() {
     # CONFIG_DIR := GOOGLE_WORKSPACE_CLI_CONFIG_DIR without trailing slashes.
     # CONFIG_DIR_ACCOUNT := its last component when it sits directly in
     # ACCOUNTS_ROOT, the account it would name, else "".
+    # SELECTED_NAME := the account name the call selects: GWS_ACCOUNT while
+    # CONFIG_DIR is unset or names that account's directory, else
+    # CONFIG_DIR_ACCOUNT. A store outside the accounts wins over GWS_ACCOUNT,
+    # so a login minted into a throwaway store selects no account.
+    local short="${GWS_ACCOUNT:-}"
     CONFIG_DIR="${GOOGLE_WORKSPACE_CLI_CONFIG_DIR:-}" CONFIG_DIR_ACCOUNT=""
     while [[ "$CONFIG_DIR" == */ ]]; do
         CONFIG_DIR="${CONFIG_DIR%/}"
     done
     if [[ -n "$CONFIG_DIR" && "${CONFIG_DIR%/*}" == "$ACCOUNTS_ROOT" ]]; then
         CONFIG_DIR_ACCOUNT="${CONFIG_DIR##*/}"
+    fi
+    if [[ -n "$short" && ( -z "$CONFIG_DIR" || "$CONFIG_DIR" == "$ACCOUNTS_ROOT/$short" ) ]]; then
+        SELECTED_NAME="$short"
+    else
+        SELECTED_NAME="$CONFIG_DIR_ACCOUNT"
     fi
 }
 
@@ -525,7 +532,7 @@ resolve_selection() {
     case "$dir" in
         "~"*) die "GOOGLE_WORKSPACE_CLI_CONFIG_DIR starts with a literal ~ ('$dir'). A quoted ~ does not expand, and gws would write under ./~ instead. Use \"\$HOME/.config/gws/<account>\"." ;;
     esac
-    split_config_dir
+    selection_names
     dir="$CONFIG_DIR"
     if [[ -n "$CONFIG_DIR_ACCOUNT" && -f "$ACCOUNTS_FILE" ]]; then
         validate_accounts
@@ -537,7 +544,7 @@ resolve_selection() {
         case "$short" in
             */* | . | ..) die "GWS_ACCOUNT must be an account name from $ACCOUNTS_FILE, got '$short'" ;;
         esac
-        if [[ -z "$dir" || "$dir" == "$ACCOUNTS_ROOT/$short" ]]; then
+        if [[ "$SELECTED_NAME" == "$short" ]]; then
             SELECTION=account ACCOUNT="$short"
             return 0
         fi

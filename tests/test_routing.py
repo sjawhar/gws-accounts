@@ -735,20 +735,26 @@ class GwscliRouting(Harness):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(fields(result.stdout)["TELEMETRY"], "0")
 
-    def test_help_and_version_run_with_no_account_and_no_token(self):
-        for args in (["--help"], [], ["version"]):
+    def test_help_and_utility_commands_run_with_no_account_and_no_token(self):
+        # gwscli's utility commands reach no account's data; auth stays refused (below).
+        for args in (["--help"], [], ["version"], ["help"], ["help", "gmail"], ["commands"], ["terms"],
+                     ["privacy"], ["skills"], ["logging"]):
             with self.subTest(args=args):
-                result = self.run_gwscli({"GWSCLI_OAUTH_TOKEN": "caller-token",
-                                          "GWS_WREN_READ_OAUTH": refreshable("wren-read")}, args=args)
+                result = self.run_gwscli({"GWSCLI_OAUTH_TOKEN": "caller-token", "GWSCLI_TELEMETRY_ENABLED": "1",
+                                          "GWS_WREN_READ_OAUTH": refreshable("wren-read")},
+                                         args=args, stdin="ALLOW_ONCE\n")
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(fields(result.stdout)["GWSCLI_TOKEN"], "")
+                got = fields(result.stdout)
+                self.assertEqual(got["GWSCLI_TOKEN"], "")
+                self.assertEqual(got["TELEMETRY"], "0")
+                self.assertEqual(got["STDIN"], "")
                 for arg in args:
                     self.assertIn(f"ARG={arg}\n", result.stdout)
                 self.assertNotIn("FETCHED=", result.stderr)
                 self.assertNotIn("LEAKED=", result.stdout)
                 self.assertNotIn("SECRET=", result.stdout)
                 self.assertEqual(self.endpoint.bodies, [])
-                self.assertFalse(self.requests_file.exists())
+                self.assertEqual(list(self.gws_root.glob("*/gwscli-requests")), [])
 
     def test_gwscli_reads_nothing_from_the_callers_stdin(self):
         # A sensitive action prompts on stderr and reads its approval from stdin.
@@ -839,17 +845,26 @@ class GwscliRouting(Harness):
                     result = run({"GWS_ACCOUNT": "a", "STUB_VALUE_GWS_A_READ_OAUTH": "fixture-bearer-value"})
                     self.assert_rejected_before_gws_or_secrets(result, 1, 'account a: cli must be "gws" or "gwscli"')
 
-    def test_an_accounts_file_error_is_reported_as_before_for_a_held_account(self):
-        cases = {
-            "not json": ("{", "not valid JSON"),
-            "another account's error": ({"wren": WREN, "b": {"tiers": {}}}, "account b: tiers must be a non-empty object"),
-        }
-        for name, (accounts, needle) in cases.items():
+    def test_invalid_json_keeps_its_error_for_a_held_account(self):
+        self.write_accounts("{")
+        result = self.run_gws({"GWS_ACCOUNT": "wren"})
+        self.assert_rejected_before_gws_or_secrets(result, 1, "not valid JSON")
+        self.assertNotIn("held to gwscli", result.stderr)
+
+    def test_another_accounts_error_does_not_lift_the_hold(self):
+        # The hold reads only the selected entry, so a broken entry elsewhere cannot open the
+        # routes that run gws before the file is checked: a caller's token, gws schema.
+        self.write_accounts({"wren": WREN, "b": {"tiers": {}}})
+        for name, env, args in (
+            ("drive call", {"GWS_ACCOUNT": "wren"}, ["drive", "files", "list"]),
+            ("caller token", {"GWS_ACCOUNT": "wren", "GOOGLE_WORKSPACE_CLI_TOKEN": "preset-token"}, ["drive", "files", "list"]),
+            ("schema", {"GWS_ACCOUNT": "wren"}, ["schema", "drive.files.list"]),
+            ("config dir", {"GOOGLE_WORKSPACE_CLI_CONFIG_DIR": str(self.gws_root / "wren")}, ["drive", "files", "list"]),
+        ):
             with self.subTest(name):
-                self.write_accounts(accounts)
-                result = self.run_gws({"GWS_ACCOUNT": "wren"})
-                self.assert_rejected_before_gws_or_secrets(result, 1, needle)
-                self.assertNotIn("held to gwscli", result.stderr)
+                result = self.run_gws({"STUB_VALUE_GWS_WREN_READ_OAUTH": refreshable("wren-read"), **env}, args=args)
+                self.assert_rejected_before_gws_or_secrets(result, 1, "account wren is held to gwscli",
+                                                           "GWS_ACCOUNT=wren gwscli <service> <tool>")
 
     # Errors
 
@@ -1040,6 +1055,19 @@ class GwscliRouting(Harness):
         self.assertEqual(self.counts({}), {"date": today, "accounts": {
             "personal": {"drive": 1}, "work@example.com": {}, "sendonly": {}, "plain@example.com": {},
             "wren": {"gmail": 1}}})
+
+    def test_count_keeps_account_names_that_start_with_a_dash(self):
+        # jq would read such a name after --args as an option.
+        today = pacific_today().isoformat()
+        self.write_accounts({"-c": {}, "-work": {}, "wren": WREN})
+        for account, line in (("-c", f"{today}\tgmail\t3\n"), ("-work", f"{today}\tdrive\t4\n"),
+                              ("wren", f"{today}\tgmail\t5\n")):
+            (self.gws_root / account).mkdir(mode=0o700)
+            (self.gws_root / account / "gwscli-requests").write_text(line, encoding="utf-8")
+        self.assertEqual(self.counts({}), {"date": today, "accounts": {
+            "-c": {"gmail": 3}, "-work": {"drive": 4}, "wren": {"gmail": 5}}})
+        self.assertEqual(self.counts({"GWS_ACCOUNT": "-c"}), {"date": today, "accounts": {"-c": {"gmail": 3}}})
+        self.assertEqual(self.counts({"GWS_ACCOUNT": "-work"}), {"date": today, "accounts": {"-work": {"drive": 4}}})
 
     def test_a_call_drops_counts_older_than_the_kept_window(self):
         today = pacific_today()
