@@ -165,7 +165,7 @@ run_gwscli_on_credential() {
 
 gwscli_main() {
     PROGRAM=gwscli
-    local real_gwscli cmd arg name_re='^[A-Za-z0-9_.-]+$'
+    local real_gwscli cmd arg words=0 name_re='^[A-Za-z0-9_.-]+$'
     read_handed
     if [[ "${1:-}" == --count ]]; then
         shift
@@ -176,6 +176,21 @@ gwscli_main() {
         case "$arg" in
             --oauth_token | --oauth_token=*)
                 die "--oauth_token would run the call on a token other than the one the account's tier releases. Drop it: bin/gwscli gives gwscli that tier's token itself." ;;
+        esac
+    done
+    # gwscli reads a flag before the tool, space-separated, as taking the next
+    # word for its value, so that word would not be the service or tool this
+    # wrapper reads (first_arg, second_arg). Up to the tool, a flag must be
+    # -h, --help or --flag=value.
+    for arg in "$@"; do
+        case "$arg" in
+            -h | --help | --?*=*) ;;
+            --) die "'--' cannot come before the gwscli tool: bin/gwscli would read the service and tool apart from gwscli. Drop it." ;;
+            -*) die "'$arg' before the gwscli tool needs its value joined to it ($arg=value), or put it after the tool: gwscli would read the next word as its value" ;;
+            *)
+                words=$((words + 1))
+                (( words < 2 )) || break
+                ;;
         esac
     done
     real_gwscli="$(find_real gwscli "$GWSCLI_INSTALL")"

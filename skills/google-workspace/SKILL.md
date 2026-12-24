@@ -81,6 +81,7 @@ env -u GWS_ACCOUNT gwscli gmail list_labels
 - Select the account and tier as for gws: `GWS_ACCOUNT=<account>` (or `GOOGLE_WORKSPACE_CLI_CONFIG_DIR="$HOME/.config/gws/<account>"`) and `GWS_TIER=<tier>`, `read` when unset. The wrapper runs only accounts with tiers.
 - The wrapper runs the tier's command, trades an `authorized_user` JSON credential for an access token (a bare token passes as it is), and gives gwscli that token alone, in `GWSCLI_OAUTH_TOKEN`, for this one call.
 - Never run `gwscli auth`, never pass `--oauth_token`, and never set `GWSCLI_OAUTH_TOKEN`. The wrapper refuses the first two and sets the third itself.
+- Write a flag that comes before the tool as `--flag=value`: the wrapper refuses a space-separated one there.
 - `gwscli`, `gwscli --help`, and gwscli's utility commands `help`, `commands`, `terms`, `privacy`, `skills`, `logging` and `version` need no account. Every call that names a service needs one, `--help` and `--schema` included, and the wrapper adds it to the account's request count (below).
 - Standard input is closed. When Google asks a person to approve an action, the call fails instead of waiting. Tell the user which call needed approval and what it would have done; do not retry it.
 - The `read` tier's scopes cover the read tools. For a write, `gwscli <service> <tool> --help --show-scopes` lists the scopes the tool accepts: pick the tier whose description grants one of them, and never write on `read`. gwscli's `reply` accepts `gmail.send`, unlike gws's `+reply`.

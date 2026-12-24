@@ -977,6 +977,37 @@ class GwscliRouting(Harness):
             with self.subTest(args=args):
                 self.assert_gwscli_refused(self.run_gwscli(self.wren(), args=args), "is not a gwscli service name")
 
+    def test_a_space_separated_flag_before_the_tool_is_refused(self):
+        # gwscli would take the next word as the flag's value, so the service and tool it runs
+        # are not the ones the wrapper reads: help or skills would skip the account, a wrong
+        # service or tool would be counted.
+        for args, flag in ((["--query", "help", "gmail", "search_threads"], "--query"),
+                           (["--oauth_client_file", "skills", "auth", "setup"], "--oauth_client_file"),
+                           (["gmail", "--query", "x", "search_threads"], "--query"),
+                           (["gmail", "-q", "x", "search_threads"], "-q")):
+            with self.subTest(args=args):
+                self.assert_gwscli_refused(self.run_gwscli(self.wren(), args=args),
+                                           f"'{flag}' before the gwscli tool needs its value joined to it ({flag}=value)")
+        self.assert_gwscli_refused(self.run_gwscli(self.wren(), args=["--", "gmail", "list_labels"]),
+                                   "'--' cannot come before the gwscli tool")
+
+    def test_a_joined_flag_or_help_before_the_tool_runs(self):
+        today = pacific_today().isoformat()
+        for args in (["gmail", "--pageSize=5", "search_threads"], ["--query=from:a", "gmail", "search_threads"],
+                     ["gmail", "search_threads", "--query", "from:a"]):
+            with self.subTest(args=args):
+                result = self.run_gwscli(self.wren(), args=args)
+                self.assert_ran_on_the_granted_token(result)
+                self.assertIn("".join(f"ARG={arg}\n" for arg in args), result.stdout)
+        self.assertEqual(self.requests_lines(), [f"{today}\tgmail\t30"])
+        for args in (["gmail", "--help"], ["gmail", "-h"], ["--help", "gmail"]):
+            with self.subTest(args=args):
+                result = self.run_gwscli(self.wren(), args=args)
+                self.assert_ran_on_the_granted_token(result)
+                self.assertIn("FETCHED=GWS_WREN_READ_OAUTH", result.stderr)
+                self.assertIn("".join(f"ARG={arg}\n" for arg in args), result.stdout)
+        self.assertEqual(self.requests_lines(), [f"{today}\tgmail\t33"])
+
     def test_oauth_token_flag_is_refused(self):
         for args in (["gmail", "list_labels", "--oauth_token=caller-token"],
                      ["--oauth_token", "caller-token", "gmail", "list_labels"], ["--oauth_token=caller-token", "--help"]):
