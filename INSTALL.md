@@ -4,9 +4,11 @@ You are a coding agent setting up gws-accounts for the person you work for. Run 
 
 The goal: for every Google account the person names, `GWS_ACCOUNT=<name> gws drive about get --params '{"fields":"user"}'` prints that account's email. The person only answers the questions in step 1, supplies their organization's OAuth client file (for accounts it does not admit, or without one, runs `gws auth setup` in step 6), and clicks through Google's consent page.
 
+From 2027-02-01, term 1 of Google's [Workspace AI Tools Addendum](https://workspace.google.com/terms/ai-tools) lets an AI agent reach Workspace data only through Google's MCP servers or gwscli, Google's Workspace CLI; an agent that calls the REST APIs directly, as gws does, is held to Standard Tier quotas. So this guide also installs gwscli behind its wrapper (step 9).
+
 Never print a credential: no client secret, refresh token or access token, and never the contents of `client_secret.json` or `credentials.*`.
 
-The [README](README.md) describes how the wrapper behaves. Once step 3 has cloned the repository, the README, skill and reference this guide links to are on disk under `~/.local/share/gws-accounts/`, and later steps refer to them there.
+The [README](README.md) describes how the wrappers behave. Once step 3 has cloned the repository, the README, skill and reference this guide links to are on disk under `~/.local/share/gws-accounts/`, and later steps refer to them there.
 
 ## 0. Prerequisites
 
@@ -20,6 +22,8 @@ jq --version                    # 1.6 or later
 git --version
 curl --version | head -n 1
 ```
+
+curl also installs gwscli in step 9, and `bin/gwscli` trades a JSON credential for an access token with it.
 
 If jq, git or curl is missing:
 
@@ -140,7 +144,7 @@ case "$(basename "$SHELL")" in
 esac
 ```
 
-Do not install the wrapper as a mise tool: the README's Install section explains why.
+Do not install the wrapper as a mise tool: the README's Install section explains why. The same `bin/` also holds `bin/gwscli`, the wrapper that step 9 puts ahead of gwscli.
 
 **Check**, in fresh shells that inherit nothing from yours:
 
@@ -300,6 +304,50 @@ GOOGLE_WORKSPACE_CLI_CONFIG_DIR="$HOME/.config/gws" gws auth logout
 
 **Check:** `ls ~/.config/gws` shows no `credentials.enc` or `credentials.json`, and every account directory is still there.
 
-## 9. Tell the person
+## 9. gwscli
 
-Say, in one line, how they use it: agents now reach Google Workspace with `GWS_ACCOUNT=<name> gws …` (for example `GWS_ACCOUNT=<name> gws drive files list --params '{"pageSize": 5}'`), and the google-workspace skill teaches them the rest once their sessions restart. Then add that if they want agents to be unable to send mail, or able to only with their approval, credential tiers are the next step: the README's Tiers section.
+From 2027-02-01, agents reach these accounts through gwscli, run by the wrapper `bin/gwscli`. Look for gwscli:
+
+```bash
+export PATH="$HOME/.local/share/gws-accounts/bin:$HOME/.local/bin:$PATH"
+type -a gwscli
+```
+
+If only the wrapper, `~/.local/share/gws-accounts/bin/gwscli`, is listed, install gwscli with Google's installer, which puts it in `~/.local/bin`, behind the wrapper on the PATH line from step 3:
+
+```bash
+curl -fsSL https://dl.google.com/workspace-cli/install.sh | bash
+```
+
+[Google's page](https://developers.google.com/workspace/guides/workspace-cli) also has a binary for each platform (Linux: `https://dl.google.com/workspace-cli/linux/gwscli`).
+
+**Check:**
+
+```bash
+export PATH="$HOME/.local/share/gws-accounts/bin:$HOME/.local/bin:$PATH"
+type -a gwscli
+gwscli version
+```
+
+`type -a gwscli` lists the wrapper first and the real gwscli after it, and `gwscli version` prints gwscli's version. `gws-accounts: the real gwscli is not on PATH` means the installer put gwscli somewhere else: find it, and put its directory on PATH behind the wrapper's.
+
+`bin/gwscli` runs only accounts with tiers, because gwscli keeps one sign-in per OS user, which every account would share. The accounts step 5 added have no tiers, so `GWS_ACCOUNT=<name> gwscli …` fails on them with `account <name> has no tiers` until they get one. Before an agent uses an account from 2027-02-01, the account needs:
+
+- tiers whose credentials come from a Desktop-app OAuth client marked "Use this client for an AI-powered agent", in a project where each product's API and its `<product>mcp.googleapis.com` service are turned on: the README's Tiers and bin/gwscli sections have the details;
+- `"cli": "gwscli"` in its entry in `accounts.json`, which makes `bin/gws` refuse every call on it.
+
+Do not set `cli` on an account without tiers: `bin/gws` would refuse it, and `bin/gwscli` could not run it. Once an account has tiers from such a client, and the person agrees, hold it to gwscli:
+
+```bash
+export PATH="$HOME/.local/share/gws-accounts/bin:$HOME/.local/bin:$PATH"
+f=~/.config/gws/accounts.json
+name='<name>'
+jq -e --arg name "$name" '.[$name] | has("tiers")' "$f" >/dev/null &&
+  jq --arg name "$name" '.[$name].cli = "gwscli"' "$f" >"$f.new" && cat "$f.new" >"$f" && rm "$f.new"
+```
+
+**Check:** `env -u GWS_ACCOUNT gws drive about get` lists that account with the line `cli: gwscli: bin/gws refuses it; run it with gwscli`, and `GWS_ACCOUNT=<name> gwscli gmail list_labels` prints the account's Gmail labels.
+
+## 10. Tell the person
+
+Say, in one line, how they use it: agents now reach Google Workspace with `GWS_ACCOUNT=<name> gws …` (for example `GWS_ACCOUNT=<name> gws drive files list --params '{"pageSize": 5}'`), and the google-workspace skill teaches them the rest once their sessions restart. Then add that if they want agents to be unable to send mail, or able to only with their approval, credential tiers are the next step: the README's Tiers section. Last, say that from 2027-02-01 Google requires agents to use gwscli, which step 9 installed behind its wrapper: each account an agent uses then needs tiers from an OAuth client marked for AI agents, and `"cli": "gwscli"`, as the README's "Google's rule for AI agents" section describes.

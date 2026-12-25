@@ -43,4 +43,4 @@ jobs:
           GWS_TEST_JQ="$RUNNER_TEMP/jq-1.6" python3 -m unittest discover -s tests -v
       - name: shellcheck
         if: runner.os == 'Linux'
-        run: shellcheck -s bash -e SC2016 bin/gws
+        run: shellcheck -s bash -e SC2016 bin/gws bin/gwscli
