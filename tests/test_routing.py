@@ -934,9 +934,14 @@ class GwscliRouting(Harness):
 
     def test_a_core_dumping_signal_adds_no_core_of_the_wrappers_own(self):
         # The stub drops its own core limit before SIGSEGV, and the wrapper starts with the hard
-        # limit, so a core dump on the wrapper's status is the wrapper's own.
+        # limit, so a core dump on the wrapper's status is the wrapper's own. When core_pattern
+        # pipes the dump to a program, Linux dumps whatever the core limit is but 1 (fs/coredump.c)
+        # and leaves that program to honour the limit, so the status cannot show it there.
         if resource.getrlimit(resource.RLIMIT_CORE)[1] == 0:
             self.skipTest("this host allows no core dumps")
+        pattern = Path("/proc/sys/kernel/core_pattern")
+        if pattern.exists() and pattern.read_text(encoding="utf-8").startswith("|"):
+            self.skipTest("core_pattern pipes core dumps to a program, which applies the core limit itself")
         write_stub(self.stub_dir, "gwscli", STUB_GWSCLI_LOG)
         report = self.root / "core-report"
         self.addCleanup(self.clean_log_paths, report)
