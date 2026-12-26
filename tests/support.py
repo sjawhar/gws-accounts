@@ -127,7 +127,9 @@ echo "gwscli-stub: done" >&2
 exit "${STUB_EXIT:-0}"
 """
 
-# Mimic gwscli's glog file and link, including a --log_dir override if supplied.
+# Mimic gwscli's glog file and link: in GOOGLE_LOG_DIR when that names a directory, else in
+# TEST_TMPDIR when that is set, else in TMPDIR (or /tmp), the real binary's order, and in the
+# directory of a --log_dir argument.
 # STUB_PID_FILE makes it wait for a signal; STUB_SELF_SIGNAL makes it end by that signal.
 STUB_GWSCLI_LOG = r"""write_logs() {
   local dir="$1" file="$1/gwscli.host.user.log.INFO.20261226-000000.$$"
@@ -135,7 +137,13 @@ STUB_GWSCLI_LOG = r"""write_logs() {
   ln -sf "${file##*/}" "$dir/gwscli.INFO"
   printf '%s\n%s\n' "$file" "$dir/gwscli.INFO" >>"$STUB_LOG_REPORT"
 }
-write_logs "${TMPDIR:-/tmp}"
+if [ -n "${GOOGLE_LOG_DIR:-}" ] && [ -d "$GOOGLE_LOG_DIR" ]; then
+  write_logs "$GOOGLE_LOG_DIR"
+elif [ -n "${TEST_TMPDIR:-}" ]; then
+  write_logs "$TEST_TMPDIR"
+else
+  write_logs "${TMPDIR:-/tmp}"
+fi
 for arg in "$@"; do
   case "$arg" in --log_dir=*) write_logs "${arg#--log_dir=}" ;; esac
 done

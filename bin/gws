@@ -167,6 +167,12 @@ def errors:
 #   counts DATE FILE...: for each count on DATE in the request count files,
 #     INDEX<TAB>PRODUCT<TAB>COUNT, INDEX being the file's place in the list
 #     from 0. A missing file holds no count.
+#   supervise STATUS COMMAND...: run COMMAND in a child and wait for it,
+#     passing SIGTERM and SIGHUP on to it. When a signal ends the child, write
+#     its number to file STATUS and exit 0; else exit with the child's exit
+#     status. A shell's wait gives 128+N for both a signal N and an exit
+#     with status 128+N; waitpid tells them apart. TERM and HUP stay blocked
+#     from before the fork until the handlers are in place, so none is lost.
 readonly PERL_HELPER='
 use strict;
 binmode STDOUT;
@@ -249,6 +255,29 @@ if ($mode eq "find") {
             print "$i\t$line->[1]\t$line->[2]\n" if $line->[0] eq $date;
         }
     }
+} elsif ($mode eq "supervise") {
+    require POSIX;
+    my $status_file = shift @ARGV;
+    my $passed = POSIX::SigSet->new(POSIX::SIGTERM(), POSIX::SIGHUP());
+    my $mask = POSIX::SigSet->new;
+    POSIX::sigprocmask(POSIX::SIG_BLOCK(), $passed, $mask) or die "gws-accounts: cannot block signals: $!\n";
+    my $child = fork;
+    defined $child or die "gws-accounts: cannot fork: $!\n";
+    if ($child == 0) {
+        POSIX::sigprocmask(POSIX::SIG_SETMASK(), $mask);
+        exec { $ARGV[0] } @ARGV;
+        print STDERR "gws-accounts: cannot run $ARGV[0]: $!\n";
+        POSIX::_exit(127);
+    }
+    $SIG{$_} = sub { kill $_[0], $child } for qw(TERM HUP);
+    POSIX::sigprocmask(POSIX::SIG_SETMASK(), $mask) or die "gws-accounts: cannot unblock signals: $!\n";
+    waitpid($child, 0) == $child or die "gws-accounts: cannot wait for $ARGV[0]: $!\n";
+    my $status = $?;
+    exit($status >> 8) unless $status & 127;
+    open(my $fh, ">", $status_file) or die "gws-accounts: cannot write $status_file: $!\n";
+    print $fh ($status & 127), "\n";
+    close($fh) or die "gws-accounts: cannot write $status_file: $!\n";
+    exit 0;
 } else {
     die "gws-accounts: no perl helper mode $mode\n";
 }
