@@ -128,6 +128,7 @@ exit "${STUB_EXIT:-0}"
 """
 
 # Mimic gwscli's glog file and link, including a --log_dir override if supplied.
+# STUB_PID_FILE makes it wait for a signal; STUB_SELF_SIGNAL makes it end by that signal.
 STUB_GWSCLI_LOG = r"""write_logs() {
   local dir="$1" file="$1/gwscli.host.user.log.INFO.20261226-000000.$$"
   : >"$file"
@@ -143,6 +144,9 @@ echo "gwscli-log: stderr" >&2
 if [ -n "${STUB_PID_FILE:-}" ]; then
   echo "$$" >"$STUB_PID_FILE"
   exec sleep 30
+fi
+if [ -n "${STUB_SELF_SIGNAL:-}" ]; then
+  kill -s "$STUB_SELF_SIGNAL" "$$"
 fi
 exit "${STUB_EXIT:-0}"
 """

@@ -132,24 +132,38 @@ exchange_refresh_token() {
         die "the token exchange for account $ACCOUNT, tier $tier answered HTTP 200 without an access_token"
 }
 
-# The private TMPDIR of the gwscli call and the pid gwscli runs in, which the
-# EXIT and signal traps read.
+# The private TMPDIR of the gwscli call, the pid gwscli runs in, and a signal
+# that reached the wrapper before that pid was known, which the traps read.
 GWSCLI_TMP=""
 GWSCLI_PID=""
+GWSCLI_PENDING=""
+
+end_gwscli() {
+    # Remove gwscli's TMPDIR and end the wrapper by signal $2 when one is
+    # given, else with exit status $1. A signal the wrapper started with
+    # ignored cannot end it, which leaves exit status $1.
+    local status="$1" signal="${2:-}"
+    trap '' TERM INT HUP
+    [[ -z "$GWSCLI_TMP" ]] || rm -rf -- "$GWSCLI_TMP" || true
+    trap - EXIT TERM INT HUP
+    [[ -z "$signal" ]] || kill -s "$signal" "$$" 2>/dev/null || true
+    exit "$status"
+}
 
 # shellcheck disable=SC2329 # Called by the signal traps.
 stop_gwscli() {
     # The wrapper got signal $1: stop gwscli with signal $2, wait for it to
-    # end, remove its TMPDIR, and end the wrapper by signal $1.
+    # end, and end the wrapper by signal $1. Before gwscli's pid is known,
+    # keep both for run_gwscli, which comes back here once it is.
     local received="$1" forward="$2"
-    trap '' TERM INT HUP
-    if [[ -n "$GWSCLI_PID" ]]; then
-        kill -s "$forward" "$GWSCLI_PID" 2>/dev/null || true
-        wait "$GWSCLI_PID" || true
+    if [[ -z "$GWSCLI_PID" ]]; then
+        GWSCLI_PENDING="$received $forward"
+        return 0
     fi
-    [[ -z "$GWSCLI_TMP" ]] || rm -rf -- "$GWSCLI_TMP" || true
-    trap - EXIT "$received"
-    kill -s "$received" "$$" || true
+    trap '' TERM INT HUP
+    kill -s "$forward" "$GWSCLI_PID" 2>/dev/null || true
+    wait "$GWSCLI_PID" || true
+    end_gwscli "$((128 + $(kill -l "$received")))" "$received"
 }
 
 run_gwscli() {
@@ -159,7 +173,7 @@ run_gwscli() {
     # output and exit status are the call's.
     # gwscli logs through glog, which writes a log file and a link in TMPDIR
     # on every run, so gwscli gets a TMPDIR of its own, removed after it.
-    local real="$1" status=0
+    local real="$1" status=0 signal=""
     shift
     export GWSCLI_TELEMETRY_ENABLED=0
     scrubbed_command "$real"
@@ -174,8 +188,12 @@ run_gwscli() {
     # ends.
     TMPDIR="$GWSCLI_TMP" "${REAL_COMMAND[@]}" "$@" </dev/null &
     GWSCLI_PID=$!
+    [[ -z "$GWSCLI_PENDING" ]] || stop_gwscli "${GWSCLI_PENDING% *}" "${GWSCLI_PENDING#* }"
     wait "$GWSCLI_PID" || status=$?
-    exit "$status"
+    # wait gives 128+N for a gwscli that signal N ended. Under exec the
+    # wrapper's own pid ended by that signal, so it still does.
+    (( status <= 128 )) || signal=$((status - 128))
+    end_gwscli "$status" "$signal"
 }
 
 run_gwscli_on_credential() {

@@ -864,6 +864,22 @@ class GwscliRouting(Harness):
                                     pass
                         proc.communicate()
 
+    def test_a_gwscli_a_signal_ends_ends_the_wrapper_by_that_signal(self):
+        # As under v0.2.0's exec, where gwscli ran in the wrapper's own pid.
+        write_stub(self.stub_dir, "gwscli", STUB_GWSCLI_LOG)
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            with self.subTest(sig=sig.name):
+                report = self.root / f"self-signal-report-{sig.name}"
+                self.addCleanup(self.clean_log_paths, report)
+                result = self.run_gwscli({"STUB_LOG_REPORT": str(report), "STUB_SELF_SIGNAL": sig.name[3:]},
+                                         args=["version"])
+                self.assertEqual(result.returncode, -sig, result.stderr)
+                self.assertEqual(result.stdout, "gwscli-log: stdout\n")
+                paths = self.log_paths(report)
+                self.assertGreaterEqual(len(paths), 2, "stub did not report its log and link")
+                for path in paths:
+                    self.assertFalse(os.path.lexists(path), f"log path remains: {path}")
+
     def test_gwscli_reads_nothing_from_the_callers_stdin(self):
         # A sensitive action prompts on stderr and reads its approval from stdin.
         for name, env, args in (("account", self.wren(), None), ("help", {}, ["--help"])):
