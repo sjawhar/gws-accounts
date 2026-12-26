@@ -167,6 +167,18 @@ def errors:
 #   counts DATE FILE...: for each count on DATE in the request count files,
 #     INDEX<TAB>PRODUCT<TAB>COUNT, INDEX being the file's place in the list
 #     from 0. A missing file holds no count.
+#   supervise DIR STATUS COMMAND...: make directory DIR, then run COMMAND in a
+#     child and wait for it, passing SIGTERM and SIGHUP on to it. When a
+#     signal ends the child, write its number to file STATUS and exit 0; else
+#     exit with the child's exit status. A shell's wait gives 128+N for both a
+#     signal N and an exit with status 128+N; waitpid tells them apart. TERM
+#     and HUP stay blocked from before DIR is made until the handlers are in
+#     place, so none is lost, and one that ends the helper before it blocks
+#     them leaves no DIR.
+#   mkdir DIR: make directory DIR, mode 0700, with TERM, INT and HUP
+#     blocked. A signal that comes before they are blocked ends the helper
+#     before it makes DIR; one that comes after is dropped at its exit, which
+#     the caller learns of by its own trap. Fails when DIR exists.
 readonly PERL_HELPER='
 use strict;
 binmode STDOUT;
@@ -249,6 +261,35 @@ if ($mode eq "find") {
             print "$i\t$line->[1]\t$line->[2]\n" if $line->[0] eq $date;
         }
     }
+} elsif ($mode eq "mkdir") {
+    require POSIX;
+    my $blocked = POSIX::SigSet->new(POSIX::SIGTERM(), POSIX::SIGINT(), POSIX::SIGHUP());
+    POSIX::sigprocmask(POSIX::SIG_BLOCK(), $blocked) or die "gws-accounts: cannot block signals: $!\n";
+    mkdir($ARGV[0], 0700) or die "gws-accounts: cannot create $ARGV[0]: $!\n";
+} elsif ($mode eq "supervise") {
+    require POSIX;
+    my ($dir, $status_file) = splice(@ARGV, 0, 2);
+    my $passed = POSIX::SigSet->new(POSIX::SIGTERM(), POSIX::SIGHUP());
+    my $mask = POSIX::SigSet->new;
+    POSIX::sigprocmask(POSIX::SIG_BLOCK(), $passed, $mask) or die "gws-accounts: cannot block signals: $!\n";
+    mkdir($dir, 0700) or die "gws-accounts: cannot create $dir: $!\n";
+    my $child = fork;
+    defined $child or die "gws-accounts: cannot fork: $!\n";
+    if ($child == 0) {
+        POSIX::sigprocmask(POSIX::SIG_SETMASK(), $mask);
+        exec { $ARGV[0] } @ARGV;
+        print STDERR "gws-accounts: cannot run $ARGV[0]: $!\n";
+        POSIX::_exit(127);
+    }
+    $SIG{$_} = sub { kill $_[0], $child } for qw(TERM HUP);
+    POSIX::sigprocmask(POSIX::SIG_SETMASK(), $mask) or die "gws-accounts: cannot unblock signals: $!\n";
+    waitpid($child, 0) == $child or die "gws-accounts: cannot wait for $ARGV[0]: $!\n";
+    my $status = $?;
+    exit($status >> 8) unless $status & 127;
+    open(my $fh, ">", $status_file) or die "gws-accounts: cannot write $status_file: $!\n";
+    print $fh ($status & 127), "\n";
+    close($fh) or die "gws-accounts: cannot write $status_file: $!\n";
+    exit 0;
 } else {
     die "gws-accounts: no perl helper mode $mode\n";
 }

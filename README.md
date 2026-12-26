@@ -47,7 +47,7 @@ The agent asks which Google accounts to set up, installs gws, gwscli, the wrappe
 Put the wrappers **before** the real gws and gwscli on PATH. Each finds its real program by skipping every copy of a wrapper on PATH, and every copy of the program that hands the call straight back to it, as mise's shim does when mise has no version of the tool for the directory; with nothing left, it exits 127 instead of looping.
 
 ```bash
-git clone --branch v0.2.0 https://github.com/sjawhar/gws-accounts ~/.local/share/gws-accounts
+git clone --branch v0.2.1 https://github.com/sjawhar/gws-accounts ~/.local/share/gws-accounts
 export PATH="$HOME/.local/share/gws-accounts/bin:$PATH"    # in your shell profile
 type -a gws gwscli                                          # each wrapper must be listed first
 ```
@@ -61,7 +61,7 @@ Do not install the wrappers as mise tools next to gws or gwscli. mise's shims mo
 The skill installs per agent:
 
 - **Claude Code**: `/plugin marketplace add sjawhar/gws-accounts`, then `/plugin install gws-accounts@gws-accounts`.
-- **omp**: `omp plugin install github:sjawhar/gws-accounts#v0.2.0`. This installs the skill (`package.json` declares it under `omp.skills`; omp loads no part of a package that lacks both an `omp` field and the legacy `pi` field) but not the wrappers: omp does not add a plugin's `bin/` to PATH, so link the wrappers as described above.
+- **omp**: `omp plugin install github:sjawhar/gws-accounts#v0.2.1`. This installs the skill (`package.json` declares it under `omp.skills`; omp loads no part of a package that lacks both an `omp` field and the legacy `pi` field) but not the wrappers: omp does not add a plugin's `bin/` to PATH, so link the wrappers as described above.
 
 ## Accounts
 
@@ -140,6 +140,7 @@ GWS_ACCOUNT=work gwscli --count
 - **`--oauth_token` is refused**, since it would run the call on a token other than the tier's.
 - **A flag before the tool must be written by its long name as `--flag=value`**: the wrapper refuses a space-separated one there, whose value gwscli would read in place of the service or tool, and an empty argument there, which gwscli skips (`-h` and `--help` stand alone).
 - **Telemetry off, standard input closed.** gwscli runs with `GWSCLI_TELEMETRY_ENABLED=0` and its standard input on `/dev/null`. When Google asks a person to approve an action, gwscli's prompt reads no answer, and the call fails instead of waiting for one. gwscli's output and exit status are the call's.
+- **Private log directory.** gwscli writes a log file and a link on every run, in `GOOGLE_LOG_DIR`, else `TEST_TMPDIR`, else `TMPDIR`. The wrapper sets all three to a private directory it makes for the call, in the caller's `TMPDIR`, or in `/tmp` when that one is unset, missing or not writable, and removes the directory when the call ends. A perl supervisor runs gwscli and waits for it, so the wrapper tells a gwscli that a signal ends from one that exits with a status above 128: it ends by that signal in the first case and exits with that status in the second, and prints nothing of its own either way. SIGTERM, SIGINT or SIGHUP to the wrapper that runs gwscli stops gwscli, removes the directory and ends that wrapper by that signal. When a tier's command releases the credential, the wrapper that runs gwscli is the copy the tier command starts, and the wrapper you started waits for the tier command: a signal to the process group reaches both, and a signal to the wrapper you started ends it alone. A call killed by SIGKILL can leave its private directory behind.
 - **Help and utility commands need no account.** `gwscli`, `gwscli --help`, and gwscli's utility commands `help`, `commands`, `terms`, `privacy`, `skills`, `logging` and `version` run with no account and no token, and count nothing. A call that names a service needs an account, `--help` included, and counts (below).
 - **The request count.** Each call that reaches gwscli adds its cost to `~/.config/gws/<account>/gwscli-requests`, under its service and the current Pacific date, the date Google's daily quotas follow: 10 for `gmail search_threads` and `gmail list_drafts`, 1 for every other tool. A `--help` or `--schema` call that names a service counts the same. The file keeps 60 days. `gwscli --count [YYYY-MM-DD]` prints one Pacific date's counts, today's by default, for the selected account, or for every account when none is selected:
 

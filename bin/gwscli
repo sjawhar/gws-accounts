@@ -132,16 +132,144 @@ exchange_refresh_token() {
         die "the token exchange for account $ACCOUNT, tier $tier answered HTTP 200 without an access_token"
 }
 
-exec_gwscli() {
-    # Exec real gwscli $1 on the call's arguments, with telemetry off and
+# The wrapper's private directory of the gwscli call, the pid of the perl
+# supervisor that runs gwscli, and a signal that reached the wrapper before
+# that pid was known, which the traps read.
+GWSCLI_TMP=""
+GWSCLI_PID=""
+GWSCLI_PENDING=""
+
+end_gwscli() {
+    # Remove the private directory and end the wrapper by signal $2 when one
+    # is given, else with exit status $1. A signal the wrapper started with
+    # ignored cannot end it, which leaves exit status $1. Commands here run
+    # with the signals ignored, which they inherit.
+    local status="$1" signal="${2:-}"
+    trap '' TERM INT HUP
+    [[ -z "$GWSCLI_TMP" ]] || rm -rf -- "$GWSCLI_TMP" || true
+    trap - EXIT TERM INT HUP
+    if [[ -n "$signal" ]]; then
+        # gwscli dumped core already if the signal dumps one; the wrapper
+        # dumps none of its own.
+        ulimit -c 0 2>/dev/null || true
+        kill -s "$signal" "$$" 2>/dev/null || true
+    fi
+    exit "$status"
+}
+
+end_by_signal() {
+    # End the wrapper by signal $1, a name the traps catch.
+    local number=15
+    case "$1" in
+        HUP) number=1 ;;
+        INT) number=2 ;;
+    esac
+    end_gwscli "$((128 + number))" "$1"
+}
+
+# shellcheck disable=SC2329 # Called by the signal traps.
+stop_gwscli() {
+    # The wrapper got signal $1: stop gwscli with signal $2, wait for it to
+    # end, and end the wrapper by signal $1. Before the supervisor's pid is
+    # known, keep both for run_gwscli, which comes back here once it is.
+    local received="$1" forward="$2"
+    if [[ -z "$GWSCLI_PID" ]]; then
+        GWSCLI_PENDING="$received $forward"
+        return 0
+    fi
+    trap '' TERM INT HUP
+    # A supervisor that the signal reaches before it blocks it dies by it,
+    # and bash reports that death on its stderr after any command.
+    exec 2>/dev/null
+    kill -s "$forward" "$GWSCLI_PID" || true
+    wait "$GWSCLI_PID" || true
+    end_by_signal "$received"
+}
+
+make_private_dir() {
+    # GWSCLI_TMP := a new directory of mode 0700 in TMPDIR, else in /tmp,
+    # where glog would write under a TMPDIR the wrapper cannot write. It
+    # stays empty when none can be made, or when a signal the traps catch
+    # comes before one is. The perl helper makes it with the signals
+    # blocked, so a signal cannot end the helper between making it and the
+    # wrapper naming it, and one that ends the helper earlier ends it before
+    # it makes anything. The helper runs in the background: bash waits for a
+    # foreground child before it runs a trap, and drops a SIGINT that reached
+    # it there when the child does not die by it. A trap also ends wait
+    # early, with a status that is not the helper's, so the directory itself
+    # says whether the helper made it: a name nothing held before, now a
+    # directory of this user's that is no link. Callers send this function's
+    # stderr to /dev/null, where bash then reports a helper a signal ended.
+    # No command substitution runs here: a trapped signal that reaches a
+    # command substitution's subshell before it resets its traps runs the
+    # trap there, which can print a parse error.
+    local base="${TMPDIR:-/tmp}" attempt candidate pid rc
+    for attempt in 1 2 3 4 5 6; do
+        (( attempt != 4 )) || base=/tmp
+        candidate="$base/gwscli.$$.$RANDOM$RANDOM"
+        [[ ! -e "$candidate" && ! -L "$candidate" ]] || continue
+        "${PERL_COMMAND[@]}" mkdir "$candidate" &
+        pid=$!
+        while rc=0; wait "$pid" || rc=$?; (( rc > 128 )) && kill -0 "$pid"; do :; done
+        if [[ -d "$candidate" && ! -L "$candidate" && -O "$candidate" ]]; then
+            GWSCLI_TMP="$candidate"
+            return 0
+        fi
+        [[ -z "$GWSCLI_PENDING" ]] || return 0
+    done
+}
+
+run_gwscli() {
+    # Run real gwscli $1 on the call's arguments, with telemetry off and
     # stdin closed, so a sensitive action's approval prompt reads no answer
     # from the caller, and with no GWS_*_OAUTH (scrubbed_command). Its
     # output and exit status are the call's.
-    local real="$1"
+    # gwscli logs through glog, which writes a log file and a link in
+    # GOOGLE_LOG_DIR, else TEST_TMPDIR, else TMPDIR, on every run, so all
+    # three name a directory of the call's own, removed after it.
+    local real="$1" status=0 signal="" name
+    local -a perl_unset=() perl_set=()
     shift
+    require_command perl
     export GWSCLI_TELEMETRY_ENABLED=0
     scrubbed_command "$real"
-    exec "${REAL_COMMAND[@]}" "$@" </dev/null
+    # gwscli gets back the perl settings PERL_COMMAND changes for perl alone.
+    for name in PERL5OPT PERL5LIB PERLLIB PERLIO PERL_UNICODE PERL_BADLANG; do
+        if [[ -n "${!name+set}" ]]; then
+            perl_set+=("$name=${!name}")
+        else
+            perl_unset+=(-u "$name")
+        fi
+    done
+    # From here a signal ends the wrapper by that signal and leaves nothing
+    # behind. A background child starts with SIGINT ignored, and gwscli
+    # keeps it ignored, so SIGINT to the wrapper stops gwscli with SIGTERM.
+    trap 'stop_gwscli TERM TERM' TERM
+    trap 'stop_gwscli INT TERM' INT
+    trap 'stop_gwscli HUP HUP' HUP
+    trap '[[ -z "$GWSCLI_TMP" ]] || rm -rf -- "$GWSCLI_TMP" || true' EXIT
+    make_private_dir 2>/dev/null
+    if [[ -z "$GWSCLI_TMP" ]]; then
+        [[ -z "$GWSCLI_PENDING" ]] || end_by_signal "${GWSCLI_PENDING% *}"
+        die "could not make a private directory for gwscli in ${TMPDIR:-/tmp} or /tmp"
+    fi
+    # In the background, since bash runs a trap only after a foreground child
+    # ends. The perl supervisor makes gwscli's directory, waits for gwscli
+    # and writes the number of a signal that ends it to $GWSCLI_TMP/signal:
+    # wait gives 128+N both for that and for an exit with status 128+N. As
+    # gwscli's parent, it is also the job bash would report a signal death of.
+    TMPDIR="$GWSCLI_TMP/tmp" TEST_TMPDIR="$GWSCLI_TMP/tmp" GOOGLE_LOG_DIR="$GWSCLI_TMP/tmp" \
+        "${PERL_COMMAND[@]}" supervise "$GWSCLI_TMP/tmp" "$GWSCLI_TMP/signal" \
+        env ${perl_unset[@]+"${perl_unset[@]}"} ${perl_set[@]+"${perl_set[@]}"} \
+        "${REAL_COMMAND[@]}" "$@" </dev/null &
+    GWSCLI_PID=$!
+    [[ -z "$GWSCLI_PENDING" ]] || stop_gwscli "${GWSCLI_PENDING% *}" "${GWSCLI_PENDING#* }"
+    wait "$GWSCLI_PID" 2>/dev/null || status=$?
+    if [[ -s "$GWSCLI_TMP/signal" ]]; then
+        read -r signal <"$GWSCLI_TMP/signal" || true
+        status=$((128 + signal))
+    fi
+    end_gwscli "$status" "$signal"
 }
 
 run_gwscli_on_credential() {
@@ -160,7 +288,7 @@ run_gwscli_on_credential() {
     fi
     count_request "$service" "$tool"
     export GWSCLI_OAUTH_TOKEN="$ACCESS_TOKEN"
-    exec_gwscli "$real" "$@"
+    run_gwscli "$real" "$@"
 }
 
 gwscli_main() {
@@ -207,7 +335,7 @@ gwscli_main() {
     case "$service" in
         "" | version | help | commands | terms | privacy | skills | logging)
             unset GWSCLI_OAUTH_TOKEN
-            exec_gwscli "$real_gwscli" "$@"
+            run_gwscli "$real_gwscli" "$@"
             ;;
     esac
     [[ "$service" != auth ]] ||
