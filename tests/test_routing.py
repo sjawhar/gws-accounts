@@ -880,6 +880,42 @@ class GwscliRouting(Harness):
                 for path in paths:
                     self.assertFalse(os.path.lexists(path), f"log path remains: {path}")
 
+    def test_a_gwscli_a_signal_ends_adds_no_line_to_stderr(self):
+        # Under v0.2.0's exec no shell stood between the caller and gwscli, so none reported
+        # gwscli's death on stderr (an OOM kill is SIGKILL).
+        write_stub(self.stub_dir, "gwscli", STUB_GWSCLI_LOG)
+        for sig in (signal.SIGKILL, signal.SIGUSR1):
+            with self.subTest(sig=sig.name):
+                report = self.root / f"stderr-signal-report-{sig.name}"
+                self.addCleanup(self.clean_log_paths, report)
+                result = self.run_gwscli({"STUB_LOG_REPORT": str(report), "STUB_SELF_SIGNAL": sig.name[3:]},
+                                         args=["version"])
+                self.assertEqual(result.returncode, -sig, result.stderr)
+                self.assertEqual(result.stdout, "gwscli-log: stdout\n")
+                self.assertEqual(result.stderr, "gwscli-log: stderr\n")
+
+    def test_a_utility_call_under_a_tmpdir_the_wrapper_cannot_write_still_runs(self):
+        # v0.2.0 ran a no-account call's gwscli under any TMPDIR; glog then wrote its log in /tmp
+        # instead. (An account call already needed a writable TMPDIR in v0.2.0: bin/gws's mktemp.)
+        write_stub(self.stub_dir, "gwscli", STUB_GWSCLI_LOG)
+        unwritable = self.root / "read-only-tmp"
+        unwritable.mkdir(mode=0o500)
+        self.addCleanup(unwritable.chmod, 0o700)
+        for kind, tmpdir in (("missing", self.root / "no-such-tmp"), ("unwritable", unwritable)):
+            for args in ([], ["version"], ["help"]):
+                with self.subTest(tmpdir=kind, args=args):
+                    report = self.root / f"tmpdir-report-{kind}-{'-'.join(args)}"
+                    self.addCleanup(self.clean_log_paths, report)
+                    result = self.run_gwscli({"TMPDIR": str(tmpdir), "STUB_LOG_REPORT": str(report),
+                                              "STUB_EXIT": "3"}, args=args)
+                    self.assertEqual(result.returncode, 3, result.stderr)
+                    self.assertEqual(result.stdout, "gwscli-log: stdout\n")
+                    self.assertEqual(result.stderr, "gwscli-log: stderr\n")
+                    paths = self.log_paths(report)
+                    self.assertGreaterEqual(len(paths), 2, "stub did not report its log and link")
+                    for path in paths:
+                        self.assertFalse(os.path.lexists(path), f"log path remains: {path}")
+
     def test_gwscli_reads_nothing_from_the_callers_stdin(self):
         # A sensitive action prompts on stderr and reads its approval from stdin.
         for name, env, args in (("account", self.wren(), None), ("help", {}, ["--help"])):
