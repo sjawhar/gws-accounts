@@ -198,8 +198,10 @@ make_private_dir() {
     # it there when the child does not die by it. A trap also ends wait
     # early, with a status that is not the helper's, so the directory itself
     # says whether the helper made it: a name nothing held before, now a
-    # directory of this user's that is no link. Callers send this function's
-    # stderr to /dev/null, where bash then reports a helper a signal ended.
+    # directory of this user's that is no link. The helper removes what it
+    # made when it is not that, so a failed check leaves nothing. Callers send
+    # this function's stderr to /dev/null, where bash then reports a helper a
+    # signal ended.
     # No command substitution runs here: a trapped signal that reaches a
     # command substitution's subshell before it resets its traps runs the
     # trap there, which can print a parse error.

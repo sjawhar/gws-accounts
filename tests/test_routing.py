@@ -6,6 +6,7 @@ The stubs and the Harness base class are in support.py.
 
 import json
 import os
+import re
 import resource
 import shutil
 import signal
@@ -955,6 +956,38 @@ class GwscliRouting(Harness):
         self.assertTrue(os.WIFSIGNALED(status), status)
         self.assertEqual(os.WTERMSIG(status), signal.SIGSEGV)
         self.assertFalse(os.WCOREDUMP(status), "the wrapper dumped a core of its own")
+
+    def test_a_made_directory_that_fails_the_check_leaves_nothing(self):
+        # A copy of the wrappers whose perl mkdir helper makes something the type or owner check
+        # refuses, as a file system that reports another owner for a new directory would.
+        faults = {
+            "type": (re.compile(r'(\$mode eq "mkdir"\) \{.*?)mkdir\((\$\w+(?:\[0\])?), 0700\)', re.S),
+                     lambda m: f'{m.group(1)}open(my $fh, ">", {m.group(2)})'),
+            "owner": (re.compile(r"\$made\[4\] == \$>"), lambda m: "$made[4] == $> + 1"),
+        }
+        for name, (pattern, fault) in faults.items():
+            with self.subTest(fault=name):
+                copy_dir = self.root / f"faulty-{name}"
+                copy_dir.mkdir()
+                text, count = pattern.subn(fault, WRAPPER.read_text(encoding="utf-8"))
+                self.assertEqual(count, 1, "fault point not found")
+                (copy_dir / "gws").write_text(text, encoding="utf-8")
+                (copy_dir / "gws").chmod(0o755)
+                shutil.copy(GWSCLI_WRAPPER, copy_dir / "gwscli")
+                tmpdir = self.root / f"faulty-tmp-{name}"
+                tmpdir.mkdir()
+                proc = subprocess.Popen(
+                    [str(copy_dir / "gwscli"), "version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, text=True, cwd=self.root, start_new_session=True,
+                    env={**self.env, "TMPDIR": str(tmpdir)},
+                )
+                _, err = proc.communicate(timeout=30)
+                left = [*tmpdir.iterdir(), *Path("/tmp").glob(f"gwscli.{proc.pid}.*")]
+                for path in left:
+                    shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
+                self.assertEqual(left, [])
+                self.assertEqual(proc.returncode, 1, err)
+                self.assertIn("could not make a private directory for gwscli", err)
 
     def test_a_utility_call_under_a_tmpdir_the_wrapper_cannot_write_still_runs(self):
         # A tier command's call makes its marker directory in TMPDIR (run_tier_command), so it needs

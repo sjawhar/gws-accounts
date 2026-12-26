@@ -178,7 +178,9 @@ def errors:
 #   mkdir DIR: make directory DIR, mode 0700, with TERM, INT and HUP
 #     blocked. A signal that comes before they are blocked ends the helper
 #     before it makes DIR; one that comes after is dropped at its exit, which
-#     the caller learns of by its own trap. Fails when DIR exists.
+#     the caller learns of by its own trap. Fails when DIR exists, and when
+#     what it made is no directory owned by this user (a file system that
+#     reports another owner), which it then removes.
 readonly PERL_HELPER='
 use strict;
 binmode STDOUT;
@@ -265,7 +267,13 @@ if ($mode eq "find") {
     require POSIX;
     my $blocked = POSIX::SigSet->new(POSIX::SIGTERM(), POSIX::SIGINT(), POSIX::SIGHUP());
     POSIX::sigprocmask(POSIX::SIG_BLOCK(), $blocked) or die "gws-accounts: cannot block signals: $!\n";
-    mkdir($ARGV[0], 0700) or die "gws-accounts: cannot create $ARGV[0]: $!\n";
+    my $dir = $ARGV[0];
+    mkdir($dir, 0700) or die "gws-accounts: cannot create $dir: $!\n";
+    my @made = lstat($dir);
+    unless (@made && -d _ && $made[4] == $>) {
+        -d _ ? rmdir($dir) : unlink($dir);
+        die "gws-accounts: $dir is no directory owned by this user\n";
+    }
 } elsif ($mode eq "supervise") {
     require POSIX;
     my ($dir, $status_file) = splice(@ARGV, 0, 2);
