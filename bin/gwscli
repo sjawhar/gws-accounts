@@ -162,7 +162,7 @@ stop_gwscli() {
     fi
     trap '' TERM INT HUP
     kill -s "$forward" "$GWSCLI_PID" 2>/dev/null || true
-    wait "$GWSCLI_PID" || true
+    wait "$GWSCLI_PID" 2>/dev/null || true
     end_gwscli "$((128 + $(kill -l "$received")))" "$received"
 }
 
@@ -182,14 +182,18 @@ run_gwscli() {
     trap 'stop_gwscli TERM TERM' TERM
     trap 'stop_gwscli INT TERM' INT
     trap 'stop_gwscli HUP HUP' HUP
-    GWSCLI_TMP="$(mktemp -d)"
+    # Under a TMPDIR the wrapper cannot write, glog would write in /tmp, so
+    # the private directory goes there.
+    GWSCLI_TMP="$(mktemp -d 2>/dev/null || TMPDIR=/tmp mktemp -d)"
     trap 'rm -rf -- "$GWSCLI_TMP" || true' EXIT
     # In the background, since bash runs a trap only after a foreground child
     # ends.
     TMPDIR="$GWSCLI_TMP" "${REAL_COMMAND[@]}" "$@" </dev/null &
     GWSCLI_PID=$!
     [[ -z "$GWSCLI_PENDING" ]] || stop_gwscli "${GWSCLI_PENDING% *}" "${GWSCLI_PENDING#* }"
-    wait "$GWSCLI_PID" || status=$?
+    # wait's stderr carries only bash's report of a job a signal ended,
+    # a line the exec of v0.2.0 never printed.
+    wait "$GWSCLI_PID" 2>/dev/null || status=$?
     # wait gives 128+N for a gwscli that signal N ended. Under exec the
     # wrapper's own pid ended by that signal, so it still does.
     (( status <= 128 )) || signal=$((status - 128))
