@@ -130,7 +130,8 @@ exit "${STUB_EXIT:-0}"
 # Mimic gwscli's glog file and link: in GOOGLE_LOG_DIR when that names a directory, else in
 # TEST_TMPDIR when that is set, else in TMPDIR (or /tmp), the real binary's order, and in the
 # directory of a --log_dir argument.
-# STUB_PID_FILE makes it wait for a signal; STUB_SELF_SIGNAL makes it end by that signal.
+# STUB_PID_FILE makes it wait for a signal; STUB_SELF_SIGNAL makes it end by that signal, with
+# no core dump of its own.
 STUB_GWSCLI_LOG = r"""write_logs() {
   local dir="$1" file="$1/gwscli.host.user.log.INFO.20261226-000000.$$"
   : >"$file"
@@ -154,6 +155,7 @@ if [ -n "${STUB_PID_FILE:-}" ]; then
   exec sleep 30
 fi
 if [ -n "${STUB_SELF_SIGNAL:-}" ]; then
+  ulimit -c 0
   kill -s "$STUB_SELF_SIGNAL" "$$"
 fi
 exit "${STUB_EXIT:-0}"

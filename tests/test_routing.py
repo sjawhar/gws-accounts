@@ -6,6 +6,7 @@ The stubs and the Harness base class are in support.py.
 
 import json
 import os
+import resource
 import shutil
 import signal
 import socket
@@ -930,6 +931,25 @@ class GwscliRouting(Harness):
                 self.assertEqual(result.returncode, exit_code, result.stderr)
                 self.assertEqual(result.stdout, "gwscli-log: stdout\n")
                 self.assertEqual(result.stderr, "gwscli-log: stderr\n")
+
+    def test_a_core_dumping_signal_adds_no_core_of_the_wrappers_own(self):
+        # The stub drops its own core limit before SIGSEGV, and the wrapper starts with the hard
+        # limit, so a core dump on the wrapper's status is the wrapper's own.
+        if resource.getrlimit(resource.RLIMIT_CORE)[1] == 0:
+            self.skipTest("this host allows no core dumps")
+        write_stub(self.stub_dir, "gwscli", STUB_GWSCLI_LOG)
+        report = self.root / "core-report"
+        self.addCleanup(self.clean_log_paths, report)
+        proc = subprocess.Popen(
+            ["/bin/sh", "-c", 'ulimit -c "$(ulimit -H -c)" && exec "$@"', "sh", str(GWSCLI_WRAPPER), "version"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=self.root,
+            env={**self.env, "STUB_LOG_REPORT": str(report), "STUB_SELF_SIGNAL": "SEGV"}, start_new_session=True,
+        )
+        _, status = os.waitpid(proc.pid, 0)
+        proc.returncode = os.waitstatus_to_exitcode(status)
+        self.assertTrue(os.WIFSIGNALED(status), status)
+        self.assertEqual(os.WTERMSIG(status), signal.SIGSEGV)
+        self.assertFalse(os.WCOREDUMP(status), "the wrapper dumped a core of its own")
 
     def test_a_utility_call_under_a_tmpdir_the_wrapper_cannot_write_still_runs(self):
         # A tier command's call makes its marker directory in TMPDIR (run_tier_command), so it needs
