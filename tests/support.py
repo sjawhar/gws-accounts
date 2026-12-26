@@ -127,6 +127,26 @@ echo "gwscli-stub: done" >&2
 exit "${STUB_EXIT:-0}"
 """
 
+# Mimic gwscli's glog file and link, including a --log_dir override if supplied.
+STUB_GWSCLI_LOG = r"""write_logs() {
+  local dir="$1" file="$1/gwscli.host.user.log.INFO.20261226-000000.$$"
+  : >"$file"
+  ln -sf "${file##*/}" "$dir/gwscli.INFO"
+  printf '%s\n%s\n' "$file" "$dir/gwscli.INFO" >>"$STUB_LOG_REPORT"
+}
+write_logs "${TMPDIR:-/tmp}"
+for arg in "$@"; do
+  case "$arg" in --log_dir=*) write_logs "${arg#--log_dir=}" ;; esac
+done
+echo "gwscli-log: stdout"
+echo "gwscli-log: stderr" >&2
+if [ -n "${STUB_PID_FILE:-}" ]; then
+  echo "$$" >"$STUB_PID_FILE"
+  exec sleep 30
+fi
+exit "${STUB_EXIT:-0}"
+"""
+
 
 def secrets_cmd(key: str) -> list[str]:
     return ["fake-secrets", key, "--"]

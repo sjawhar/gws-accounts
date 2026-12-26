@@ -7,16 +7,19 @@ The stubs and the Harness base class are in support.py.
 import json
 import os
 import shutil
+import signal
 import socket
 import stat
 import subprocess
+import time
 import unittest
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from support import (ACCOUNTS, BARE_TOKEN_CALL, FAKE_ENV, GWSCLI_WRAPPER, STUB_GWS, STUB_GWSCLI, WRAPPER, Harness,
-                     TokenEndpoint, credential, fields, logging_stub, refreshable, secrets_cmd, write_stub)
+from support import (ACCOUNTS, BARE_TOKEN_CALL, FAKE_ENV, GWSCLI_WRAPPER, STUB_GWS, STUB_GWSCLI, STUB_GWSCLI_LOG,
+                     WRAPPER, Harness, TokenEndpoint, credential, fields, logging_stub, refreshable, secrets_cmd,
+                     write_stub)
 
 
 class Routing(Harness):
@@ -755,6 +758,111 @@ class GwscliRouting(Harness):
                 self.assertNotIn("SECRET=", result.stdout)
                 self.assertEqual(self.endpoint.bodies, [])
                 self.assertEqual(list(self.gws_root.glob("*/gwscli-requests")), [])
+
+    def log_paths(self, report):
+        return report.read_text(encoding="utf-8").splitlines() if report.exists() else []
+
+    def clean_log_paths(self, report):
+        for path in self.log_paths(report):
+            if os.path.lexists(path):
+                os.unlink(path)
+
+    def test_gwscli_removes_logs_on_every_route(self):
+        write_stub(self.stub_dir, "gwscli", STUB_GWSCLI_LOG)
+        tmpdir = self.root / "caller-tmp"
+        tmpdir.mkdir()
+        routes = [(str(args), {}, args) for args in
+                  ([], ["version"], ["help"], ["commands"], ["terms"], ["privacy"], ["skills"], ["logging"])]
+        routes.append(("account", self.wren(), None))
+        for index, (name, env, args) in enumerate(routes):
+            for tmp_set in (False, True):
+                with self.subTest(route=name, tmp_set=tmp_set):
+                    report = self.root / f"log-report-{index}-{tmp_set}"
+                    self.addCleanup(self.clean_log_paths, report)
+                    variables = {**env, "STUB_LOG_REPORT": str(report), "STUB_EXIT": "3"}
+                    if tmp_set:
+                        variables["TMPDIR"] = str(tmpdir)
+                    result = self.run_gwscli(variables, args=args)
+                    paths = self.log_paths(report)
+                    self.assertGreaterEqual(len(paths), 2, "stub did not report its log and link")
+                    for path in paths:
+                        self.assertTrue(os.path.isabs(path), path)
+                        self.assertFalse(os.path.lexists(path), f"log path remains: {path}")
+                    leftovers = [path for path in self.root.rglob("*")
+                                 if path.name == "gwscli.INFO"
+                                 or any(f".log.{level}." in path.name for level in ("INFO", "WARNING", "ERROR"))
+                                 or path.name.endswith((".INFO", ".WARNING", ".ERROR"))]
+                    self.assertEqual(leftovers, [])
+                    self.assertEqual(result.stdout, "gwscli-log: stdout\n")
+                    prefix = "FETCHED=GWS_WREN_READ_OAUTH\n" if name == "account" else ""
+                    self.assertEqual(result.stderr, prefix + "gwscli-log: stderr\n")
+                    self.assertEqual(result.returncode, 3)
+
+    def test_signals_stop_gwscli_and_remove_logs(self):
+        write_stub(self.stub_dir, "gwscli", STUB_GWSCLI_LOG)
+        routes = (("version", {}, ["version"]),
+                  ("account", {"GWS_ACCOUNT": "wren", "GWS_WREN_READ_OAUTH": refreshable("caller")},
+                   ["gmail", "list_labels"]))
+        for name, env, args in routes:
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                with self.subTest(route=name, sig=sig.name):
+                    report = self.root / f"signal-report-{name}-{sig.name}"
+                    pid_file = self.root / f"signal-pid-{name}-{sig.name}"
+                    self.addCleanup(self.clean_log_paths, report)
+                    proc = subprocess.Popen(
+                        [str(GWSCLI_WRAPPER), *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE, text=True, cwd=self.root, start_new_session=True,
+                        env={**self.env, **env, "TMPDIR": str(self.root), "STUB_LOG_REPORT": str(report),
+                             "STUB_PID_FILE": str(pid_file)},
+                    )
+                    pid = None
+                    passed = False
+                    try:
+                        deadline = time.monotonic() + 10
+                        while time.monotonic() < deadline:
+                            text = pid_file.read_text(encoding="utf-8").strip() if pid_file.exists() else ""
+                            if text:
+                                pid = int(text)
+                                break
+                            if proc.poll() is not None:
+                                break
+                            time.sleep(0.02)
+                        self.assertIsNotNone(pid, "stub did not report its pid within 10 seconds")
+                        sent = time.monotonic()
+                        os.kill(proc.pid, sig)
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            self.fail("wrapper did not exit within 5 seconds of the signal")
+                        self.assertEqual(proc.returncode, -sig)
+                        while True:
+                            try:
+                                os.kill(pid, 0)
+                            except ProcessLookupError:
+                                break
+                            if time.monotonic() - sent >= 5:
+                                state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True,
+                                                       text=True).stdout.strip()
+                                self.assertTrue(state.startswith("Z"), f"stub pid {pid} still running: {state}")
+                                break
+                            time.sleep(0.02)
+                        paths = self.log_paths(report)
+                        self.assertGreaterEqual(len(paths), 2, "stub did not report its log and link")
+                        for path in paths:
+                            self.assertFalse(os.path.lexists(path), f"log path remains: {path}")
+                        passed = True
+                    finally:
+                        if not passed:
+                            try:
+                                os.killpg(proc.pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                            if pid is not None:
+                                try:
+                                    os.kill(pid, signal.SIGKILL)
+                                except ProcessLookupError:
+                                    pass
+                        proc.communicate()
 
     def test_gwscli_reads_nothing_from_the_callers_stdin(self):
         # A sensitive action prompts on stderr and reads its approval from stdin.

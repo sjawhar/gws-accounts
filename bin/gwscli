@@ -132,16 +132,50 @@ exchange_refresh_token() {
         die "the token exchange for account $ACCOUNT, tier $tier answered HTTP 200 without an access_token"
 }
 
-exec_gwscli() {
-    # Exec real gwscli $1 on the call's arguments, with telemetry off and
+# The private TMPDIR of the gwscli call and the pid gwscli runs in, which the
+# EXIT and signal traps read.
+GWSCLI_TMP=""
+GWSCLI_PID=""
+
+# shellcheck disable=SC2329 # Called by the signal traps.
+stop_gwscli() {
+    # The wrapper got signal $1: stop gwscli with signal $2, wait for it to
+    # end, remove its TMPDIR, and end the wrapper by signal $1.
+    local received="$1" forward="$2"
+    trap '' TERM INT HUP
+    if [[ -n "$GWSCLI_PID" ]]; then
+        kill -s "$forward" "$GWSCLI_PID" 2>/dev/null || true
+        wait "$GWSCLI_PID" || true
+    fi
+    [[ -z "$GWSCLI_TMP" ]] || rm -rf -- "$GWSCLI_TMP" || true
+    trap - EXIT "$received"
+    kill -s "$received" "$$" || true
+}
+
+run_gwscli() {
+    # Run real gwscli $1 on the call's arguments, with telemetry off and
     # stdin closed, so a sensitive action's approval prompt reads no answer
     # from the caller, and with no GWS_*_OAUTH (scrubbed_command). Its
     # output and exit status are the call's.
-    local real="$1"
+    # gwscli logs through glog, which writes a log file and a link in TMPDIR
+    # on every run, so gwscli gets a TMPDIR of its own, removed after it.
+    local real="$1" status=0
     shift
     export GWSCLI_TELEMETRY_ENABLED=0
     scrubbed_command "$real"
-    exec "${REAL_COMMAND[@]}" "$@" </dev/null
+    # A background child starts with SIGINT ignored, and gwscli keeps it
+    # ignored, so SIGINT to the wrapper stops gwscli with SIGTERM.
+    trap 'stop_gwscli TERM TERM' TERM
+    trap 'stop_gwscli INT TERM' INT
+    trap 'stop_gwscli HUP HUP' HUP
+    GWSCLI_TMP="$(mktemp -d)"
+    trap 'rm -rf -- "$GWSCLI_TMP" || true' EXIT
+    # In the background, since bash runs a trap only after a foreground child
+    # ends.
+    TMPDIR="$GWSCLI_TMP" "${REAL_COMMAND[@]}" "$@" </dev/null &
+    GWSCLI_PID=$!
+    wait "$GWSCLI_PID" || status=$?
+    exit "$status"
 }
 
 run_gwscli_on_credential() {
@@ -160,7 +194,7 @@ run_gwscli_on_credential() {
     fi
     count_request "$service" "$tool"
     export GWSCLI_OAUTH_TOKEN="$ACCESS_TOKEN"
-    exec_gwscli "$real" "$@"
+    run_gwscli "$real" "$@"
 }
 
 gwscli_main() {
@@ -207,7 +241,7 @@ gwscli_main() {
     case "$service" in
         "" | version | help | commands | terms | privacy | skills | logging)
             unset GWSCLI_OAUTH_TOKEN
-            exec_gwscli "$real_gwscli" "$@"
+            run_gwscli "$real_gwscli" "$@"
             ;;
     esac
     [[ "$service" != auth ]] ||
