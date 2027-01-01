@@ -155,13 +155,10 @@ class Routing(Harness):
     # Tiers
 
     def test_read_tier_runs_by_default_on_the_account_store(self):
-        caller_tmp = self.root / "caller-tmp"
-        caller_tmp.mkdir()
         for exit_code in (0, 42):
             with self.subTest(exit_code=exit_code):
                 result = self.run_gws({
                     "GWS_ACCOUNT": "personal",
-                    "TMPDIR": str(caller_tmp),
                     "STUB_VALUE_GWS_PERSONAL_READ_OAUTH": credential("personal-read"),
                     "STUB_EXIT": str(exit_code),
                 })
@@ -175,14 +172,56 @@ class Routing(Harness):
                 self.assertEqual(got["CLIENT_ID"], "personal-read-client-id")
                 self.assertEqual(got["CLIENT_SECRET"], "personal-read-client-secret")
                 self.assertNotIn("LEAKED=", result.stdout)
-                self.assert_in_memory_and_gone(got["FILE"], caller_tmp)
+                self.assert_in_memory_and_gone(got["FILE"])
 
-    def assert_in_memory_and_gone(self, path, caller_tmp):
-        """PATH was in /dev/shm during the call, or in the caller's TMPDIR on a machine without it, and is deleted."""
-        in_memory = os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)
-        self.assertTrue(Path(path).is_relative_to("/dev/shm" if in_memory else caller_tmp), path)
+    def assert_in_memory_and_gone(self, path):
+        """PATH was in /dev/shm during the call, where the machine has one, and its directory is deleted."""
+        if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
+            self.assertTrue(Path(path).is_relative_to("/dev/shm"), path)
         self.assertFalse(Path(path).parent.exists(), path)
-        self.assertEqual(list(caller_tmp.iterdir()), [])
+
+    @unittest.skipUnless(os.access("/dev/shm", os.W_OK), "the machine has no /dev/shm")
+    def test_the_next_call_deletes_what_a_killed_call_left_and_nothing_in_use(self):
+        def start(name):
+            """Start a call whose gws waits until HOLD is deleted. Returns HOLD, the pids of gws and its wrapper, and their directory."""
+            hold = self.root / name
+            proc = subprocess.Popen(
+                [str(WRAPPER), "drive", "files", "list"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, cwd=self.root, start_new_session=True,
+                env={**self.env, "GWS_ACCOUNT": "personal", "STUB_HOLD": str(hold),
+                     "STUB_VALUE_GWS_PERSONAL_READ_OAUTH": credential("personal-read")},
+            )
+            self.addCleanup(proc.wait, 10)
+            self.addCleanup(lambda: proc.poll() is None and os.killpg(proc.pid, signal.SIGKILL))
+            self.wait_until(hold.exists)
+            gws, wrapper, directory = hold.read_text(encoding="utf-8").split()
+            return hold, int(gws), int(wrapper), Path(directory)
+
+        def next_call():
+            result = self.run_gws({"GWS_ACCOUNT": "personal",
+                                   "STUB_VALUE_GWS_PERSONAL_READ_OAUTH": credential("personal-read")})
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        _, gws, wrapper, killed = start("killed")
+        running_hold, _, running_wrapper, running = start("running")
+        os.kill(wrapper, signal.SIGKILL)
+        os.kill(gws, signal.SIGKILL)
+        self.assertTrue((killed / "credential.json").exists())
+        next_call()
+        self.assertFalse(killed.exists())
+        self.assertTrue((running / "credential.json").exists())
+
+        os.kill(running_wrapper, signal.SIGKILL)
+        next_call()
+        self.assertTrue((running / "credential.json").exists(), "its gws still runs")
+        running_hold.unlink()
+        self.wait_until(lambda: next_call() or not running.exists())
+
+    def wait_until(self, condition):
+        deadline = time.monotonic() + 10
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, "nothing happened within 10 seconds")
+            time.sleep(0.02)
 
     def test_json_credential_clears_an_inherited_access_token(self):
         result = self.run_gws({
@@ -216,13 +255,10 @@ class Routing(Harness):
         self.assertEqual(got["DIR"], str(self.gws_root / "personal"))
 
     def test_named_tier_runs_its_command_on_a_private_store(self):
-        caller_tmp = self.root / "caller-tmp"
-        caller_tmp.mkdir()
         for exit_code in (0, 42):
             with self.subTest(exit_code=exit_code):
                 result = self.run_gws({
                     "GWS_ACCOUNT": "personal",
-                    "TMPDIR": str(caller_tmp),
                     "GWS_TIER": "send",
                     "STUB_VALUE_GWS_PERSONAL_SEND_OAUTH": credential("personal-send"),
                     "STUB_EXIT": str(exit_code),
@@ -232,8 +268,8 @@ class Routing(Harness):
                 self.assertNotIn("FETCHED=GWS_PERSONAL_READ_OAUTH", result.stderr)
                 got = fields(result.stdout)
                 self.assertFalse(Path(got["DIR"]).is_relative_to(self.gws_root))
-                self.assert_in_memory_and_gone(got["DIR"], caller_tmp)
-                self.assert_in_memory_and_gone(got["FILE"], caller_tmp)
+                self.assert_in_memory_and_gone(got["DIR"])
+                self.assert_in_memory_and_gone(got["FILE"])
                 self.assertNotIn("LEAKED=", result.stdout)
 
     def test_bare_access_token_reaches_gws_without_credential_variables(self):

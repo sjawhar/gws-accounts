@@ -19,15 +19,16 @@ export PATH="$HOME/.local/share/gws-accounts/bin:$HOME/.local/bin:$PATH"
 bash --version | head -n 1      # 3.2 or later
 perl -e 'print "perl $^V\n"'   # macOS and most Linux distributions ship it
 jq --version                    # 1.6 or later
+flock --version                 # Linux only, where util-linux ships it
 git --version
 curl --version | head -n 1
 ```
 
 curl also installs gwscli in step 9, and `bin/gwscli` trades a JSON credential for an access token with it.
 
-If jq, git or curl is missing:
+If jq, git, curl or flock is missing:
 
-- **Linux:** ask the person before running `sudo apt-get update && sudo apt-get install -y jq git curl ca-certificates` (or their distribution's equivalent; as root, as in a container, leave out `sudo`).
+- **Linux:** ask the person before running `sudo apt-get update && sudo apt-get install -y jq git curl ca-certificates util-linux` (or their distribution's equivalent; as root, as in a container, leave out `sudo`).
 - **macOS:** curl ships with macOS, and so does jq from macOS 15. If `git --version` only offers to install the Xcode Command Line Tools, ask the person before running `xcode-select --install`, and wait for its installer to finish. If jq is missing: with Homebrew, run `brew install jq`; without it, put jq 1.7.1's release binary (macOS 13 or later) in `~/.local/bin`, checked against the release's `sha256sum.txt`:
 
   ```bash
