@@ -155,10 +155,13 @@ class Routing(Harness):
     # Tiers
 
     def test_read_tier_runs_by_default_on_the_account_store(self):
+        caller_tmp = self.root / "caller-tmp"
+        caller_tmp.mkdir()
         for exit_code in (0, 42):
             with self.subTest(exit_code=exit_code):
                 result = self.run_gws({
                     "GWS_ACCOUNT": "personal",
+                    "TMPDIR": str(caller_tmp),
                     "STUB_VALUE_GWS_PERSONAL_READ_OAUTH": credential("personal-read"),
                     "STUB_EXIT": str(exit_code),
                 })
@@ -172,7 +175,14 @@ class Routing(Harness):
                 self.assertEqual(got["CLIENT_ID"], "personal-read-client-id")
                 self.assertEqual(got["CLIENT_SECRET"], "personal-read-client-secret")
                 self.assertNotIn("LEAKED=", result.stdout)
-                self.assertFalse(Path(got["FILE"]).exists())
+                self.assert_in_memory_and_gone(got["FILE"], caller_tmp)
+
+    def assert_in_memory_and_gone(self, path, caller_tmp):
+        """PATH was in /dev/shm during the call, or in the caller's TMPDIR on a machine without it, and is deleted."""
+        in_memory = os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)
+        self.assertTrue(Path(path).is_relative_to("/dev/shm" if in_memory else caller_tmp), path)
+        self.assertFalse(Path(path).parent.exists(), path)
+        self.assertEqual(list(caller_tmp.iterdir()), [])
 
     def test_json_credential_clears_an_inherited_access_token(self):
         result = self.run_gws({
@@ -206,10 +216,13 @@ class Routing(Harness):
         self.assertEqual(got["DIR"], str(self.gws_root / "personal"))
 
     def test_named_tier_runs_its_command_on_a_private_store(self):
+        caller_tmp = self.root / "caller-tmp"
+        caller_tmp.mkdir()
         for exit_code in (0, 42):
             with self.subTest(exit_code=exit_code):
                 result = self.run_gws({
                     "GWS_ACCOUNT": "personal",
+                    "TMPDIR": str(caller_tmp),
                     "GWS_TIER": "send",
                     "STUB_VALUE_GWS_PERSONAL_SEND_OAUTH": credential("personal-send"),
                     "STUB_EXIT": str(exit_code),
@@ -218,10 +231,9 @@ class Routing(Harness):
                 self.assertIn("FETCHED=GWS_PERSONAL_SEND_OAUTH", result.stderr)
                 self.assertNotIn("FETCHED=GWS_PERSONAL_READ_OAUTH", result.stderr)
                 got = fields(result.stdout)
-                store = Path(got["DIR"])
-                self.assertFalse(store.is_relative_to(self.gws_root))
-                self.assertFalse(store.exists())
-                self.assertFalse(Path(got["FILE"]).exists())
+                self.assertFalse(Path(got["DIR"]).is_relative_to(self.gws_root))
+                self.assert_in_memory_and_gone(got["DIR"], caller_tmp)
+                self.assert_in_memory_and_gone(got["FILE"], caller_tmp)
                 self.assertNotIn("LEAKED=", result.stdout)
 
     def test_bare_access_token_reaches_gws_without_credential_variables(self):

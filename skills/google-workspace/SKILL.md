@@ -179,17 +179,34 @@ To undo a login into the wrong store, delete that store's files. Do not revoke t
 A tier command may instead release a bare, short-lived OAuth2 access token; the wrapper passes it directly to gws and does not need a client ID, client secret, refresh token, or temporary credentials file. The steps below mint an `authorized_user` JSON credential (`client_id`, `client_secret`, `refresh_token`) when the tier command needs a renewable credential. Mint each tier as its own consent, with exactly that tier's scopes, on a Desktop-app OAuth client from a Google Cloud project the account's organization trusts (`gws auth setup` creates one with gcloud):
 
 ```bash
-store="$(mktemp -d)"
-GOOGLE_WORKSPACE_CLI_CLIENT_ID=<client id> GOOGLE_WORKSPACE_CLI_CLIENT_SECRET=<client secret> \
-GOOGLE_WORKSPACE_CLI_CONFIG_DIR="$store" \
-  gws auth login --readonly
-GOOGLE_WORKSPACE_CLI_CONFIG_DIR="$store" gws auth export --unmasked | jq -c . | <store it where the tier's command reads it>
-rm -rf "$store"
+log="$(mktemp)"
+(
+  set -euo pipefail
+  trap '' HUP
+  dir=/dev/shm; [[ -d "$dir" && -w "$dir" ]] || dir="${TMPDIR:-/tmp}"
+  store="$(mktemp -d "$dir/gws-mint.XXXXXX")"
+  trap 'rm -rf "$store"' EXIT
+  trap 'exit 1' INT TERM
+  export GOOGLE_WORKSPACE_CLI_CONFIG_DIR="$store"
+  client_id=<client id>
+  client_secret="$(<command that prints the client secret>)"
+  GOOGLE_WORKSPACE_CLI_CLIENT_ID="$client_id" GOOGLE_WORKSPACE_CLI_CLIENT_SECRET="$client_secret" \
+    perl -e '$SIG{HUP} = "DEFAULT"; setpgrp; $limit = shift; defined($pid = fork) or die "fork: $!";
+      unless ($pid) { exec @ARGV or die "exec: $!" }
+      $SIG{ALRM} = sub { kill TERM => -$$ }; alarm $limit; waitpid $pid, 0; exit $? >> 8' \
+    1800 gws auth login --readonly
+  login="$(gws auth export --unmasked | jq -ce .)"
+  printf '%s\n' "$login" | <store it where the tier's command reads it>
+  echo stored
+) >"$log" 2>&1 &
+echo "$log"
 ```
+
+Run the block whole, in one command. It works in the background, prints the log's path and writes the consent URL to that log: go on with steps 2 to 4 of [references/auth-login.md](references/auth-login.md), then read the log, whose last line is `stored` after a success. The block deletes the store when it ends, also after a failure or when the login's 30 minutes are over. To stop it early, end the process group that the login's `perl` leads (`kill -- -<pid of perl>`), not the block. A killed block leaves the login running and its `gws-mint.*` directory in `/dev/shm` or `TMPDIR`: end the login in that way first, then delete the directory, because a login that completes later makes it again.
 
 This mints the `read` tier. For another tier, pass `--scopes` with exactly that tier's Workspace scopes in place of `--readonly`.
 
-- Pass the client through the environment. gws also reads a `client_secret.json` in the console's download format, but ignores one missing a required field (`installed.client_id`, `client_secret`, `project_id`, `auth_uri`, or `token_uri`).
+- Pass the client through the environment, and have a command print its secret, as above: a secret typed into the block is in the transcript and in the shell's arguments. gws also reads a `client_secret.json` in the console's download format, but ignores one missing a required field (`installed.client_id`, `client_secret`, `project_id`, `auth_uri`, or `token_uri`).
 - The consent page names the OAuth client's app, not the account. Tell the human which Google account to choose before they open it.
 - `gws auth login` always adds `openid` and the `userinfo` scopes. If a consumer needs a credential with exactly one scope, mint it with a tool that requests only the scopes given.
 - Pipe the value into the store. Never put it in argv, a file you leave behind, or the transcript.

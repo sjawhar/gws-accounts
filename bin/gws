@@ -931,7 +931,13 @@ run_on_tier_credential() {
     local real_gws="$1" key="$2" store="$3" value token="" creds_file="" client_id="" client_secret="" rc=0
     shift 3
     value="${!key}"
-    TMP_DIR="$(mktemp -d)"
+    # /dev/shm is memory: a killed call leaves no login on disk, and nothing that
+    # copies or keeps TMPDIR takes one along. macOS has no /dev/shm.
+    if [[ -d /dev/shm && -w /dev/shm ]]; then
+        TMP_DIR="$(mktemp -d /dev/shm/gws.XXXXXX)"
+    else
+        TMP_DIR="$(mktemp -d)"
+    fi
     trap 'rm -rf -- "$TMP_DIR"' EXIT
     classify_credential "$key"
     if [[ "$CREDENTIAL_KIND" == json ]]; then
@@ -1062,7 +1068,7 @@ main() {
     if [[ "$cmd" == auth ]]; then
         [[ -z "${GWS_TIER:-}" ]] || die "gws auth manages the login stored in $GOOGLE_WORKSPACE_CLI_CONFIG_DIR; GWS_TIER does not apply to it"
         if (( HAS_TIERS )) && [[ "$(second_arg "$@")" == login ]]; then
-            die "$ACCOUNT gets its credentials from its tier commands, and a login stored in $GOOGLE_WORKSPACE_CLI_CONFIG_DIR would be used only when this wrapper is bypassed. Mint a tier's credential into a throwaway store instead: GOOGLE_WORKSPACE_CLI_CONFIG_DIR=\"\$(mktemp -d)\" gws auth login --scopes <scopes>, then gws auth export --unmasked (the google-workspace skill has the steps)."
+            die "$ACCOUNT gets its credentials from its tier commands, and a login stored in $GOOGLE_WORKSPACE_CLI_CONFIG_DIR would be used only when this wrapper is bypassed. Mint a tier's credential into a throwaway store instead, with the minting block of the google-workspace skill, which deletes the store when it ends."
         fi
         run_auth_login_headless "$real_gws" "$@"
         exec_real "$real_gws" "$@"
