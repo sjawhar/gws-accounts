@@ -179,20 +179,39 @@ To undo a login into the wrong store, delete that store's files. Do not revoke t
 A tier command may instead release a bare, short-lived OAuth2 access token; the wrapper passes it directly to gws and does not need a client ID, client secret, refresh token, or temporary credentials file. The steps below mint an `authorized_user` JSON credential (`client_id`, `client_secret`, `refresh_token`) when the tier command needs a renewable credential. Mint each tier as its own consent, with exactly that tier's scopes, on a Desktop-app OAuth client from a Google Cloud project the account's organization trusts (`gws auth setup` creates one with gcloud):
 
 ```bash
-store="$(mktemp -d)"
-GOOGLE_WORKSPACE_CLI_CLIENT_ID=<client id> GOOGLE_WORKSPACE_CLI_CLIENT_SECRET=<client secret> \
-GOOGLE_WORKSPACE_CLI_CONFIG_DIR="$store" \
-  gws auth login --readonly
-GOOGLE_WORKSPACE_CLI_CONFIG_DIR="$store" gws auth export --unmasked | jq -c . | <store it where the tier's command reads it>
-rm -rf "$store"
+log="$(mktemp)"
+(
+  set -euo pipefail
+  trap '' HUP
+  dir=/dev/shm; [[ -d "$dir" && -w "$dir" ]] || dir="${TMPDIR:-/tmp}"
+  store="$dir/gws-mint.$EUID"
+  rm -rf "$store"; mkdir -m 700 "$store"
+  trap 'rm -rf "$store"; echo ended' EXIT
+  trap 'exit 1' INT TERM
+  export GOOGLE_WORKSPACE_CLI_CONFIG_DIR="$store"
+  client_id=<client id>
+  client_secret="$(<command that prints the client secret>)"
+  GOOGLE_WORKSPACE_CLI_CLIENT_ID="$client_id" GOOGLE_WORKSPACE_CLI_CLIENT_SECRET="$client_secret" \
+    perl -e '$SIG{HUP} = "DEFAULT"; setpgrp; warn "to stop this login: kill -- -$$\n"; $limit = shift;
+      defined($pid = fork) or die "fork: $!";
+      unless ($pid) { exec @ARGV or die "exec: $!" }
+      $SIG{ALRM} = sub { kill TERM => -$$ }; alarm $limit; waitpid $pid, 0; exit($? & 127 ? 1 : $? >> 8)' \
+    1800 gws auth login --readonly
+  login="$(gws auth export --unmasked | jq -ce .)"
+  printf '%s\n' "$login" | <store it where the tier's command reads it> >/dev/null
+  echo stored
+) >"$log" 2>&1 &
+echo "$log"
 ```
+
+Run the block whole, in one command. It works in the background, prints the log's path and writes the consent URL to that log: go on with steps 2 to 4 of [references/auth-login.md](references/auth-login.md), then read the log. Its last line is `ended` once the block is over, and the line before that is `stored` after a success only. Run one block at a time: it first deletes the store that an earlier, killed block left. The block deletes the store when it ends, also after a failure or when the login's 30 minutes are over. To stop it early, run the `kill` that the log names, and do not end the block. A killed block leaves the login running and the store in place: end the login in that way before you run the block again, because a login that completes later writes into the new block's store.
 
 This mints the `read` tier. For another tier, pass `--scopes` with exactly that tier's Workspace scopes in place of `--readonly`.
 
-- Pass the client through the environment. gws also reads a `client_secret.json` in the console's download format, but ignores one missing a required field (`installed.client_id`, `client_secret`, `project_id`, `auth_uri`, or `token_uri`).
+- Pass the client through the environment, and have a command print its secret, as above: a secret typed into the block is in the transcript and in the shell's arguments. gws also reads a `client_secret.json` in the console's download format, but ignores one missing a required field (`installed.client_id`, `client_secret`, `project_id`, `auth_uri`, or `token_uri`).
 - The consent page names the OAuth client's app, not the account. Tell the human which Google account to choose before they open it.
 - `gws auth login` always adds `openid` and the `userinfo` scopes. If a consumer needs a credential with exactly one scope, mint it with a tool that requests only the scopes given.
-- Pipe the value into the store. Never put it in argv, a file you leave behind, or the transcript.
+- Pipe the value into the store. Never put it in argv, a file you leave behind, or the transcript. The block throws away what the store command prints, because some commands repeat their input. Use one whose error messages do not hold the value: those go to the log.
 - A credential that cannot read (`gmail.send` alone) proves its identity by sending one message to the account's own address; find it in Sent with the read tier.
 - For a tier that gwscli runs on, use a Desktop-app client marked "Use this client for an AI-powered agent", in a project where the product's API and its `<product>mcp.googleapis.com` service are turned on: Google refuses a token from any other client. Pass `--scopes` with the scopes the tier's tools accept (`--help --show-scopes`). Before the account has a tier, the wrapper runs no call that names a service, so ask the real gwscli, which `type -a gwscli` lists after the wrapper.
 - For an account held to gwscli, the throwaway store runs only `gws auth login` and `gws auth export`. Make no Workspace call with gws in it, the Admin SDK and mail attachments included: the credential goes to a gwscli tier, and every call goes through gwscli.

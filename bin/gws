@@ -922,6 +922,36 @@ tier_launch_env() {
         GOOGLE_WORKSPACE_CLI_CLIENT_ID="$4" GOOGLE_WORKSPACE_CLI_CLIENT_SECRET="$5"
 }
 
+private_dir() {
+    # TMP_DIR := a new private directory for a login. /dev/shm is memory: a
+    # killed call leaves no login on disk, and nothing that copies or keeps
+    # TMPDIR takes one along. macOS has no /dev/shm.
+    # A killed call runs no trap, so each call deletes the directories there
+    # that nobody locks. The lock is on a descriptor that real gws inherits: it
+    # holds until the wrapper and gws have both ended. The lock on PARENT keeps
+    # another call from deleting a directory between its making and its lock.
+    local parent="/dev/shm/gws-accounts.$EUID" parent_fd left lock_fd
+    if [[ ! -d /dev/shm || ! -w /dev/shm ]]; then
+        TMP_DIR="$(mktemp -d)"
+        return
+    fi
+    require_command flock
+    mkdir -m 700 "$parent" 2>/dev/null || true
+    [[ -d "$parent" && ! -L "$parent" && -O "$parent" ]] || die "$parent is not a directory of this user"
+    exec {parent_fd}<"$parent"
+    flock "$parent_fd"
+    for left in "$parent"/*; do
+        # A call that ends deletes its own directory, so LEFT can be gone.
+        { exec {lock_fd}<"$left"; } 2>/dev/null || continue
+        ! flock -n "$lock_fd" || rm -rf -- "$left"
+        exec {lock_fd}<&-
+    done
+    TMP_DIR="$(mktemp -d "$parent/XXXXXX")"
+    exec {lock_fd}<"$TMP_DIR"
+    flock "$lock_fd"
+    exec {parent_fd}<&-
+}
+
 run_on_tier_credential() {
     # Run real gws with the selected tier credential. An authorized_user JSON
     # credential is written to a 0600 file and may use STORE for its token
@@ -931,7 +961,7 @@ run_on_tier_credential() {
     local real_gws="$1" key="$2" store="$3" value token="" creds_file="" client_id="" client_secret="" rc=0
     shift 3
     value="${!key}"
-    TMP_DIR="$(mktemp -d)"
+    private_dir
     trap 'rm -rf -- "$TMP_DIR"' EXIT
     classify_credential "$key"
     if [[ "$CREDENTIAL_KIND" == json ]]; then
@@ -1062,7 +1092,7 @@ main() {
     if [[ "$cmd" == auth ]]; then
         [[ -z "${GWS_TIER:-}" ]] || die "gws auth manages the login stored in $GOOGLE_WORKSPACE_CLI_CONFIG_DIR; GWS_TIER does not apply to it"
         if (( HAS_TIERS )) && [[ "$(second_arg "$@")" == login ]]; then
-            die "$ACCOUNT gets its credentials from its tier commands, and a login stored in $GOOGLE_WORKSPACE_CLI_CONFIG_DIR would be used only when this wrapper is bypassed. Mint a tier's credential into a throwaway store instead: GOOGLE_WORKSPACE_CLI_CONFIG_DIR=\"\$(mktemp -d)\" gws auth login --scopes <scopes>, then gws auth export --unmasked (the google-workspace skill has the steps)."
+            die "$ACCOUNT gets its credentials from its tier commands, and a login stored in $GOOGLE_WORKSPACE_CLI_CONFIG_DIR would be used only when this wrapper is bypassed. Mint a tier's credential into a throwaway store instead, with the minting block of the google-workspace skill, which deletes the store when it ends."
         fi
         run_auth_login_headless "$real_gws" "$@"
         exec_real "$real_gws" "$@"

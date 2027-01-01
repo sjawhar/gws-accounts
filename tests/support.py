@@ -51,12 +51,17 @@ for v in $(compgen -e | grep -i '_proxy$'); do
 done
 echo "NEUTRAL=${neutral# }"
 echo "SET=${set_nonempty# }"
+if [ -n "${STUB_HOLD:-}" ]; then
+  printf '%s %s %s\n' "$$" "$PPID" "${GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE%/*}" >"$STUB_HOLD.new" && mv "$STUB_HOLD.new" "$STUB_HOLD"
+  while [ -e "$STUB_HOLD" ]; do sleep 0.05; done
+fi
 if [ -n "${STUB_TOKEN_SCAN_DIR:-}" ]; then
   PYTHON -c 'import os, pathlib, sys
 token = os.environ["GOOGLE_WORKSPACE_CLI_TOKEN"].encode()
-for path in pathlib.Path(sys.argv[1]).rglob("*"):
-    if path.is_file() and token in path.read_bytes():
-        raise SystemExit("access token was materialized on disk")' "$STUB_TOKEN_SCAN_DIR" || exit $?
+for root in sys.argv[1:]:
+    for path in pathlib.Path(root).rglob("*"):
+        if path.is_file() and token in path.read_bytes():
+            raise SystemExit("access token was materialized on disk")' "$STUB_TOKEN_SCAN_DIR" "${GOOGLE_WORKSPACE_CLI_CONFIG_DIR%/*}" || exit $?
 fi
 echo "EMPTY=${empty# }"
 printf 'ARG=%s\n' "$@"
